@@ -796,8 +796,11 @@ connects, without forcing the assignment afterwards:
 * Unlike `workspace-to-monitor-force-assignment`, this option applies defaults at startup
   and for displays first seen in the current AeroSpace session. You can still move these workspaces later
   with xref:commands.adoc#move-workspace-to-monitor[move-workspace-to-monitor]
+* If a newly connected display's initial geometry does not yet match a rule, unsuccessful
+  assignments are retried as its geometry settles, until they succeed or the display disconnects.
+  Explicitly moving or summoning a workspace cancels its pending assignment.
 * Sleep/wake, resolution changes, display rearrangement, and reconnecting a known display
-  do not reapply these defaults. AeroSpace remembers the last workspace-to-display placement
+  do not reapply successfully completed defaults. AeroSpace remembers the last workspace-to-display placement
   for the current session and restores it when that display returns.
 * Explicitly moving or summoning a workspace while its display is disconnected overrides
   the remembered placement. `workspace-to-monitor-force-assignment` remains enforced.

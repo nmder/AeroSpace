@@ -85,18 +85,26 @@ final class Workspace: TreeNode, NonLeafTreeNodeObject, Hashable, Comparable {
     nonisolated func hash(into hasher: inout Hasher) { hasher.combine(name) }
 }
 
-@MainActor func applyWorkspaceToMonitorAssignmentsOnConnect(onlyDisplayIds: Set<String>? = nil) {
+@discardableResult
+@MainActor func applyWorkspaceToMonitorAssignmentsOnConnect(
+    onlyDisplayIds: Set<String>? = nil,
+    onlyWorkspaceNames: Set<String>? = nil,
+) -> Set<String> {
     let sortedMonitors = globalSortedMonitorInfos
+    var assignedWorkspaces: Set<String> = []
     for (workspaceName, assignment) in config.workspaceToMonitorAssignmentOnConnect {
-        guard let targetMonitorInfo = assignment.resolveMonitor(sortedMonitors: sortedMonitors),
+        guard onlyWorkspaceNames?.contains(workspaceName) != false,
+              let targetMonitorInfo = assignment.resolveMonitor(sortedMonitors: sortedMonitors),
               onlyDisplayIds?.contains(targetMonitorInfo.physicalDisplayId) != false
         else { continue }
         let workspace = Workspace.get(byName: workspaceName)
         let wasVisible = workspace.isVisible
         guard targetMonitorInfo.bindWorkspace(workspace) else { continue }
         recordExplicitWorkspaceMonitorMove(workspace)
+        assignedWorkspaces.insert(workspaceName)
         if wasVisible {
             _ = targetMonitorInfo.setVisibleWorkspace(workspace)
         }
     }
+    return assignedWorkspaces
 }

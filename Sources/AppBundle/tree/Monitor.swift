@@ -3,6 +3,7 @@ import Common
 
 @MainActor private var pointToMonitor: [Point: Monitor] = [:]
 @MainActor private var monitorPlacementHistory = MonitorPlacementHistory()
+@MainActor private var pendingMonitorAssignments = PendingMonitorAssignments()
 @MainActor private var lastVisibleWorkspaceByDisplay: [String: String] = [:]
 
 final class Monitor: TreeNode, NonLeafTreeNodeObject {
@@ -27,6 +28,7 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
 
 @MainActor func recordExplicitWorkspaceMonitorMove(_ workspace: Workspace) {
     monitorPlacementHistory.recordExplicitMove(workspace: workspace.name, displayId: workspace.workspaceMonitorInfo.physicalDisplayId)
+    pendingMonitorAssignments.cancel(workspace: workspace.name)
 }
 
 @MainActor private func rearrangeMonitors() {
@@ -81,9 +83,21 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
     }
 
     // Geometry/order refreshes and known displays returning from sleep are not new connections.
-    // Startup applies all defaults explicitly once configuration has loaded.
-    if !previouslyPresentIds.isEmpty && !newDisplayIds.isEmpty {
-        applyWorkspaceToMonitorAssignmentsOnConnect(onlyDisplayIds: newDisplayIds)
+    // Retry only unfinished rules for genuinely new displays as their geometry settles.
+    pendingMonitorAssignments.retainConnectedDisplays(presentIds)
+    if !previouslyPresentIds.isEmpty {
+        pendingMonitorAssignments.register(
+            newDisplayIds: newDisplayIds,
+            workspaceNames: Set(config.workspaceToMonitorAssignmentOnConnect.keys),
+        )
+    }
+    for displayId in presentIds.sorted() {
+        let workspaceNames = pendingMonitorAssignments.pendingWorkspaces(for: displayId)
+        guard !workspaceNames.isEmpty else { continue }
+        applyWorkspaceToMonitorAssignmentsOnConnect(
+            onlyDisplayIds: [displayId],
+            onlyWorkspaceNames: workspaceNames,
+        )
     }
 }
 

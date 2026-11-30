@@ -5,6 +5,10 @@ struct MonitorPlacementHistory {
     private(set) var workspaceDisplayIds: [String: String] = [:]
     private var awaitingDisplay: Set<String> = []
 
+    func isAwaitingDisplay(workspace: String) -> Bool {
+        awaitingDisplay.contains(workspace)
+    }
+
     mutating func observe(workspace: String, displayId: String) {
         if !awaitingDisplay.contains(workspace) {
             workspaceDisplayIds[workspace] = displayId

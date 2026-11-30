@@ -26,18 +26,37 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
     @MainActor static var all: [Monitor] { Array(pointToMonitor.values) }
 }
 
+@MainActor func isWorkspaceAwaitingDisplay(_ workspace: Workspace) -> Bool {
+    monitorPlacementHistory.isAwaitingDisplay(workspace: workspace.name)
+}
+
 @MainActor func recordExplicitWorkspaceMonitorMove(_ workspace: Workspace) {
     monitorPlacementHistory.recordExplicitMove(workspace: workspace.name, displayId: workspace.workspaceMonitorInfo.physicalDisplayId)
     pendingMonitorAssignments.cancel(workspace: workspace.name)
 }
 
-@MainActor private func rearrangeMonitors() {
-    let newInfos = globalUnsortedMonitorInfos
+@MainActor func rememberWorkspaceMonitorPlacement(_ workspace: Workspace) {
+    monitorPlacementHistory.observe(workspace: workspace.name, displayId: workspace.workspaceMonitorInfo.physicalDisplayId)
+}
+
+@MainActor func restoreRememberedWorkspaceMonitorPlacement(_ workspace: Workspace) {
+    guard workspace.forceAssignedMonitorInfo == nil,
+          let displayId = monitorPlacementHistory.workspaceDisplayIds[workspace.name],
+          let monitor = pointToMonitor.values.first(where: { $0.info.physicalDisplayId == displayId })
+    else { return }
+    _ = monitor.info.bindWorkspace(workspace)
+}
+
+@MainActor func reconcileMonitors(_ newInfos: [MonitorInfo]) {
     // Display enumeration may briefly be empty during wake. Keep the previous tree intact.
     guard !newInfos.isEmpty else { return }
     let oldMonitors = Array(pointToMonitor.values)
     var oldByDisplay = Dictionary(uniqueKeysWithValues: oldMonitors.map { ($0.info.physicalDisplayId, $0) })
     let previouslyPresentIds = Set(oldByDisplay.keys)
+    let incomingDisplayIds = Set(newInfos.map(\.physicalDisplayId))
+    for monitor in oldMonitors where !incomingDisplayIds.contains(monitor.info.physicalDisplayId) {
+        protectFloatingWindowsForSystemTransition(monitor.allLeafWindowsRecursive)
+    }
     for monitor in oldMonitors {
         let container = monitor.getWorkspacesContainerOrCreate()
         if let visibleName = container.visibleWorkspaceNameOrStale {
@@ -111,7 +130,7 @@ extension MonitorInfo {
         if let existing = pointToMonitor[rect.topLeftCorner], existing.info.physicalDisplayId == physicalDisplayId {
             return existing
         }
-        rearrangeMonitors()
+        reconcileMonitors(globalUnsortedMonitorInfos)
         return pointToMonitor.values.first(where: { $0.info.physicalDisplayId == physicalDisplayId }).orDie("Display is no longer connected")
     }
 
@@ -142,6 +161,6 @@ extension MonitorInfo {
             oldInfo.isMain != newInfo.isMain
     }
     if topologyChanged {
-        rearrangeMonitors()
+        reconcileMonitors(newMonitorInfos)
     }
 }

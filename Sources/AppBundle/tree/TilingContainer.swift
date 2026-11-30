@@ -15,6 +15,14 @@ final class TilingContainer: TreeNode, NonLeafTreeNodeObject { // todo consider 
         }
     }
 
+    // Recovery restores this container's saved description without propagating an
+    // orientation change through unrelated live ancestors.
+    func restoreRecoveryLayout(orientation: Orientation, layout: Layout) {
+        lifeStatus = .alive
+        _orientation = orientation
+        _layout = layout
+    }
+
     func copyFrom(_ other: TilingContainer) {
         self._orientation = other.orientation
         self._layout = other.layout

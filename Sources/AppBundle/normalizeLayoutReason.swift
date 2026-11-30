@@ -43,7 +43,11 @@
                             window.bind(to: macosMinimizedWindowsContainer, adaptiveWeight: WEIGHT_DOESNT_MATTER, index: INDEX_BIND_LAST)
                         }
                     default:
-                        if config.crossWorkspaceFloatingWindows && window.isFloating && !workspace.isVisible {
+                        if shouldRelocateFloatingWindowAcrossWorkspaces(
+                            window,
+                            workspace: workspace,
+                            awaitingDisplay: isWorkspaceAwaitingDisplay(workspace),
+                        ) {
                             guard let windowRect = try await window.getAxRect(.cancellable) else { continue }
                             let targetWorkspace = globalFocus.workspace
                             window.setAxFrame(
@@ -65,6 +69,16 @@
     }
 }
 
+@MainActor func shouldRelocateFloatingWindowAcrossWorkspaces(
+    _ window: Window,
+    workspace: Workspace,
+    awaitingDisplay: Bool,
+) -> Bool {
+    let preserveRecovery = shouldPreserveRecoveredFloatingMembership(window, workspace: workspace)
+    return config.crossWorkspaceFloatingWindows && window.isFloating && window.lifeStatus.isInhabited &&
+        !workspace.isVisible && !awaitingDisplay && !preserveRecovery
+}
+
 @MainActor func exitMacOsNativeUnconventionalState(
     window: Window,
     prevParentKind: WindowParentCases.Kind,
@@ -75,7 +89,7 @@
     switch prevParentKind {
         case .floatingWindowsContainer:
             window.bindAsFloatingWindow(to: workspace)
-            _ = window.focusWindow()
+            _ = window.focusWindow(preserveRecoveredFloatingMembership: true)
         case .tilingContainer:
             try await window.relayoutWindow(on: workspace, cm, forceTile: true)
         case .macosPopupWindowsContainer: // Since the window was minimized/fullscreened it was mistakenly detected as popup. Relayout the window

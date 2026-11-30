@@ -25,16 +25,26 @@ final class MacWindow: Window {
     static func getOrRegister(windowId: OpaqueWindowId, macApp: MacApp) async throws -> MacWindow {
         if let existing = allWindowsMap[windowId] { return existing }
         let rect = try await macApp.getAxRect(windowId, .cancellable)
-        let data = try await unbindAndGetBindingDataForNewWindow(
-            windowId,
-            macApp,
-            isStartup
-                ? (rect?.center.monitorApproximation ?? mainMonitorInfo).visibleWorkspace
-                : globalFocus.workspace,
-            window: nil,
-            .cancellable,
-        )
+        let data: BindingData
+        if let workspace = windowRecoveryWorkspace(windowId: windowId, appPid: macApp.pid) {
+            // A known returning identity does not need asynchronous reclassification.
+            // Construct it on a live root, then restore and publish it atomically below.
+            data = BindingData(parent: workspace.rootTilingContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+        } else {
+            data = try await unbindAndGetBindingDataForNewWindow(
+                windowId,
+                macApp,
+                isStartup
+                    ? (rect?.center.monitorApproximation ?? mainMonitorInfo).visibleWorkspace
+                    : globalFocus.workspace,
+                window: nil,
+                .cancellable,
+            )
+        }
 
+        // Atomic synchronous section. A competing discovery may have completed during
+        // AX awaits; do not reposition or publish that existing window a second time.
+        if let existing = allWindowsMap[windowId] { return existing }
         if !isStartup,
            config.crossWorkspaceFloatingWindows,
            data.parent is FloatingWindowsContainer,
@@ -55,20 +65,13 @@ final class MacWindow: Window {
             }
         }
 
-        // atomic synchronous section
-        if let existing = allWindowsMap[windowId] { return existing }
         let window = MacWindow(windowId, macApp, lastFloatingSize: rect?.size, parent: data.parent, adaptiveWeight: data.adaptiveWeight, index: data.index)
         allWindowsMap[windowId] = window
+        let restored = restoreClosedWindowIfNeeded(window)
 
         try await debugWindowsIfRecording(window, .cancellable)
-        // Windows rediscovered after sleep or a temporary AX outage must restore their cached workspace,
-        // even when floating windows normally follow the current workspace.
-        let shouldSkipClosedWindowsCacheRestore = config.crossWorkspaceFloatingWindows && window.isFloating && !isStartup &&
-            !isWindowInClosedWindowsCache(window.windowId)
-        if shouldSkipClosedWindowsCacheRestore {
-            // A genuinely new floating window must not discard windows still returning from sleep.
-            await runOnWindowDetected(ifConventional: window)
-        } else if try await !restoreClosedWindowsCacheIfNeeded(newlyDetectedWindow: window) {
+        if !restored {
+            // Detection callbacks for genuinely new windows preserve missing peers' records.
             await runOnWindowDetected(ifConventional: window)
         }
         return window
@@ -117,8 +120,8 @@ final class MacWindow: Window {
         if MacWindow.allWindowsMap.removeValue(forKey: windowId) == nil {
             return
         }
-        if !skipClosedWindowsCache && !(config.crossWorkspaceFloatingWindows && isFloating) {
-            cacheClosedWindowIfNeeded()
+        if !skipClosedWindowsCache {
+            cacheWindowsBeforeDisappearance([self])
         }
         let parent = unbindFromParent().parent
         let deadWindowWorkspace = parent.nodeWorkspace
@@ -162,6 +165,7 @@ final class MacWindow: Window {
     }
 
     override func closeAxWindow() {
+        forgetClosedWindowRecovery(windowId: windowId)
         garbageCollect(skipClosedWindowsCache: true)
         macApp.closeAndUnregisterAxWindow(windowId)
     }

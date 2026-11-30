@@ -9,9 +9,28 @@ import Common
     if nativeFocused?.parent is MacosPopupWindowsContainer {
         return
     }
-    if nativeFocused?.windowId != lastKnownNativeFocusedWindowId {
-        _ = nativeFocused?.focusWindow()
+    let resumedFloatingWindow = nativeFocused.map { resumeFloatingWindowBeforeNativeFocus($0, on: globalFocus.workspace) } ?? false
+    if resumedFloatingWindow || nativeFocused?.windowId != lastKnownNativeFocusedWindowId {
+        _ = nativeFocused?.focusWindow(preserveRecoveredFloatingMembership: true)
         lastKnownNativeFocusedWindowId = nativeFocused?.windowId
     }
-    nativeFocused?.macAppUnsafe.lastFocusedNativeWindowOpaqueId = nativeFocused?.windowId
+    if let macWindow = nativeFocused as? MacWindow {
+        macWindow.macApp.lastFocusedNativeWindowOpaqueId = macWindow.windowId
+    }
+}
+
+@MainActor func resumeFloatingWindowBeforeNativeFocus(_ window: Window, on workspace: Workspace) -> Bool {
+    guard config.crossWorkspaceFloatingWindows,
+          window.layoutReason == .macos(prevParentKind: .floatingWindowsContainer)
+    else { return false }
+    switch window.windowParentCases {
+        case .macosHiddenAppsWindowsContainer, .macosMinimizedWindowsContainer:
+            // Capture the destination before focusWindow() can reveal the old workspace.
+            window.layoutReason = .standard
+            window.bindAsFloatingWindow(to: workspace)
+            forgetClosedWindowRecovery(windowId: window.windowId)
+            return true
+        default:
+            return false
+    }
 }

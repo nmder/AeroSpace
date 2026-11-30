@@ -32,6 +32,7 @@ func runHeavyCompleteRefreshSession(
     if !TrayMenuModel.shared.isEnabled { return }
     let res = await Result {
         try await $refreshSessionEvent.withValue(event) {
+            gcMonitors() // Restore display placement before focus/AX rediscovery can use fallback workspaces.
             let nativeFocused = try await getNativeFocusedWindow(.cancellable)
             if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
             updateFocusCache(nativeFocused)
@@ -66,6 +67,7 @@ func runLightSession<T>(
     activeRefreshTask?.cancel() // Give priority to runSession
     activeRefreshTask = nil
     return try await $refreshSessionEvent.withValue(event) {
+        gcMonitors() // Commands and focus callbacks must see the current monitor topology.
         let nativeFocused = try await getNativeFocusedWindow(.cancellable)
         if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
         updateFocusCache(nativeFocused)
@@ -123,11 +125,8 @@ private func refresh() async throws {
     let aliveWindowIds = mapping.values.flatMap(\.keys).toSet()
 
     let disappearedWindows = MacWindow.allWindows.filter { !aliveWindowIds.contains($0.windowId) }
-    if !disappearedWindows.isEmpty {
-        // Snapshot before detaching any windows, but retain earlier batches that AX still
-        // hasn't rediscovered. Sleep/lock disappearance can span multiple refreshes.
-        cacheClosedWindowIfNeeded()
-    }
+    // Preserve transition recovery while treating ordinary floating-window dismissal as close.
+    cacheWindowsBeforeDisappearance(disappearedWindows)
     for window in disappearedWindows {
         window.lifeStatus = .dead
         window.garbageCollect(skipClosedWindowsCache: true)
@@ -135,6 +134,7 @@ private func refresh() async throws {
     for (app, windows) in mapping {
         for (windowId, lifeStatus) in windows {
             try await MacWindow.getOrRegister(windowId: windowId, macApp: app).lifeStatus = lifeStatus
+            if lifeStatus == .alive { finishFloatingWindowRecovery(windowId) }
         }
     }
 

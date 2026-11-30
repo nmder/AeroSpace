@@ -1,166 +1,368 @@
 import AppKit
 import Common
 
-/// First line of defence against lock screen
-///
-/// When you lock the screen, all accessibility API becomes unobservable (all attributes become empty, window id
-/// becomes nil, etc.) which tricks AeroSpace into thinking that all windows were closed.
-/// That's why every time a window dies AeroSpace caches the "entire world" (unless window is already presented in the cache)
-/// so that once the screen is unlocked, AeroSpace could restore windows to where they were
-@MainActor private var closedWindowsCache = FrozenWorld(monitors: [], windowIds: [])
+// Recovery owns missing-window membership and layout hints only. It never replays the
+// world, chooses a visible workspace, changes monitor placement, or focuses a window.
+@MainActor private var recoveryRecords: [OpaqueWindowId: WindowRecoveryRecord] = [:]
+@MainActor private var recoveredContainers: [ObjectIdentifier: TilingContainer] = [:]
 
-// Retain membership independently of the latest tree snapshot: AX can lose windows in batches,
-// and genuinely new windows can appear before every previously missing window returns.
-private struct CachedWindowBinding {
-    let workspaceName: String
-    let floating: Bool
-}
+private enum RecoveryAnchor {
+    case window(OpaqueWindowId, weight: CGFloat)
+    // Keep source identities alive while hints refer to them. ObjectIdentifier alone
+    // would become ambiguous if a deallocated container's address were reused.
+    case container(TilingContainer, weight: CGFloat)
 
-@MainActor private var cachedWindowBindings: [OpaqueWindowId: CachedWindowBinding] = [:]
-
-struct FrozenMonitor: Sendable {
-    let physicalDisplayId: String
-    let workspaces: [FrozenWorkspace]
-
-    @MainActor init(_ monitor: Monitor) {
-        self.physicalDisplayId = monitor.info.physicalDisplayId
-        self.workspaces = monitor.getWorkspacesContainerOrCreate().children.map { FrozenWorkspace($0 as! Workspace) }
-    }
-}
-
-struct FrozenWorkspace: Sendable {
-    let name: String
-    let rootTilingNode: FrozenContainer
-    let floatingWindows: [FrozenWindow]
-    let macosUnconventionalWindows: [FrozenWindow]
-
-    @MainActor init(_ workspace: Workspace) {
-        name = workspace.name
-        rootTilingNode = FrozenContainer(workspace.rootTilingContainer)
-        floatingWindows = workspace.floatingWindows.map(FrozenWindow.init)
-        macosUnconventionalWindows =
-            workspace.macOsNativeHiddenAppsWindowsContainer.children.map { FrozenWindow($0 as! Window) } +
-            workspace.macOsNativeFullscreenWindowsContainer.children.map { FrozenWindow($0 as! Window) }
-    }
-}
-
-@MainActor func cacheClosedWindowIfNeeded() {
-    let allWs = Workspace.all
-    let allWindowIds = allWs.flatMap { collectAllWindowIdsRecursive($0) }.toSet()
-    if allWindowIds.isSubset(of: closedWindowsCache.windowIds) {
-        return // already cached; don't replace the snapshot with a partially detached tree
-    }
-    for workspace in allWs {
-        for window in workspace.allLeafWindowsRecursive {
-            cachedWindowBindings[window.windowId] = CachedWindowBinding(
-                workspaceName: workspace.name,
-                floating: window.isFloating || window.layoutReason == .macos(prevParentKind: .floatingWindowsContainer),
-            )
+    @MainActor init?(_ node: TreeNode) {
+        guard let parent = node.parent as? TilingContainer else { return nil }
+        let weight = node.getWeight(parent.orientation)
+        if let window = node as? Window {
+            self = .window(window.windowId, weight: weight)
+        } else if let container = node as? TilingContainer {
+            self = .container(container, weight: weight)
+        } else {
+            return nil
         }
     }
-    closedWindowsCache = FrozenWorld(
-        monitors: Monitor.all.map(FrozenMonitor.init),
-        windowIds: allWindowIds,
-    )
+
+    var weight: CGFloat {
+        switch self {
+            case .window(_, let weight), .container(_, let weight): weight
+        }
+    }
+
+    @MainActor func matches(_ node: TreeNode) -> Bool {
+        switch self {
+            case .window(let id, _): (node as? Window)?.windowId == id
+            case .container(let original, _):
+                node === original || recoveredContainers[ObjectIdentifier(original)] === node
+        }
+    }
+}
+
+private struct RecoveryContainer {
+    let original: TilingContainer
+    let orientation: Orientation
+    let layout: Layout
+    let weight: CGFloat
+    let index: Int
+    let siblings: [RecoveryAnchor]
+    let children: [RecoveryAnchor]
+
+    @MainActor init(_ container: TilingContainer) {
+        original = container
+        orientation = container.orientation
+        layout = container.layout
+        children = container.children.compactMap(RecoveryAnchor.init)
+        index = container.ownIndex(in: .all) ?? 0
+        if let parent = container.parent as? TilingContainer {
+            weight = container.getWeight(parent.orientation)
+            siblings = parent.children.compactMap(RecoveryAnchor.init)
+        } else {
+            weight = 1
+            siblings = []
+        }
+    }
+}
+
+private struct WindowRecoveryRecord {
+    let workspaceName: String
+    let appPid: Int32
+    let parentKind: WindowParentCases.Kind
+    let layoutReason: LayoutReason
+    let weight: CGFloat
+    var path: [RecoveryContainer]?
+    var siblings: [RecoveryAnchor]
+    let index: Int
+    var isPending: Bool
+
+    @MainActor init?(_ window: Window, pending: Bool) {
+        guard let workspace = window.nodeWorkspace, let parent = window.windowParentCases else { return nil }
+        workspaceName = workspace.name
+        appPid = window.app.pid
+        parentKind = parent.kind
+        layoutReason = window.layoutReason
+        isPending = pending
+        index = window.ownIndex(in: .all) ?? 0
+        if let tilingParent = window.parent as? TilingContainer {
+            weight = window.getWeight(tilingParent.orientation)
+            path = window.parents.reversed().compactMap { $0 as? TilingContainer }.map(RecoveryContainer.init)
+            siblings = tilingParent.children.compactMap(RecoveryAnchor.init)
+        } else {
+            weight = WEIGHT_AUTO
+            path = nil
+            siblings = []
+        }
+    }
+
+    mutating func invalidateLayoutHints() {
+        path = nil
+        siblings = []
+    }
+}
+
+@MainActor private func captureWindowRecovery(_ window: Window, pending: Bool) {
+    if let macApp = window.app as? MacApp, macApp.nsApp.isTerminated { return }
+    if var existing = recoveryRecords[window.windowId] {
+        // Later disappearance batches and overlapping system events must not overwrite
+        // membership captured before temporary fallback or AX unavailability.
+        existing.isPending = existing.isPending || pending
+        recoveryRecords[window.windowId] = existing
+    } else if let record = WindowRecoveryRecord(window, pending: pending) {
+        recoveryRecords[window.windowId] = record
+    }
+}
+
+@MainActor func captureWindowRecoveryBeforeSystemTransition(_ windows: [Window]) {
+    for window in windows where window.lifeStatus.isInhabited {
+        captureWindowRecovery(window, pending: false)
+    }
+}
+
+@MainActor func cacheWindowsBeforeDisappearance(_ windows: [Window]) {
+    for window in windows {
+        if config.crossWorkspaceFloatingWindows && window.isFloatingForRecovery &&
+            !isWindowProtectedForRecovery(window.windowId)
+        {
+            forgetClosedWindowRecovery(windowId: window.windowId)
+        } else {
+            captureWindowRecovery(window, pending: true)
+        }
+    }
+}
+
+// Kept for explicit snapshots and existing regression fixtures. Production disappearance
+// captures only the affected windows through cacheWindowsBeforeDisappearance.
+@MainActor func cacheClosedWindowIfNeeded() {
+    for workspace in Workspace.all {
+        for window in workspace.allLeafWindowsRecursive {
+            captureWindowRecovery(window, pending: true)
+        }
+    }
 }
 
 @MainActor func isWindowInClosedWindowsCache(_ windowId: OpaqueWindowId) -> Bool {
-    cachedWindowBindings[windowId] != nil
+    recoveryRecords[windowId] != nil
 }
 
-@MainActor func restoreClosedWindowsCacheIfNeeded(newlyDetectedWindow: Window) async throws -> Bool {
-    if !isWindowInClosedWindowsCache(newlyDetectedWindow.windowId) {
-        return false
-    }
-    let monitors = globalUnsortedMonitorInfos
-    let displayIdToMonitorInfo = monitors.grouped { $0.physicalDisplayId }
-    // Keep references while rebuilding trees, including temporarily detached roots.
-    let windowsById = Dictionary(uniqueKeysWithValues: Workspace.all.flatMap(\.allLeafWindowsRecursive).map { ($0.windowId, $0) })
+@MainActor func hasProtectedWindowRecoveryCapture(_ window: Window, workspace: Workspace) -> Bool {
+    isWindowProtectedForRecovery(window.windowId) && recoveryRecords[window.windowId]?.workspaceName == workspace.name
+}
 
-    for monitor in closedWindowsCache.monitors {
-        for frozenWorkspace in monitor.workspaces {
-            let workspace = Workspace.get(byName: frozenWorkspace.name)
-            _ = displayIdToMonitorInfo[monitor.physicalDisplayId]?
-                .singleOrNil()?
-                .bindWorkspace(workspace)
-            for frozenWindow in frozenWorkspace.floatingWindows {
-                windowsById[frozenWindow.id]?.bindAsFloatingWindow(to: workspace)
-            }
-            for frozenWindow in frozenWorkspace.macosUnconventionalWindows { // Will get fixed by normalizations
-                windowsById[frozenWindow.id]?.bindAsFloatingWindow(to: workspace)
-            }
-            let prevRoot = workspace.rootTilingContainer // Save prevRoot into a variable to avoid it being garbage collected earlier than needed
-            let potentialOrphans = prevRoot.allLeafWindowsRecursive
-            prevRoot.unbindFromParent()
-            restoreTreeRecursive(frozenContainer: frozenWorkspace.rootTilingNode, parent: workspace, index: INDEX_BIND_LAST, windowsById: windowsById)
-            for window in (potentialOrphans - workspace.rootTilingContainer.allLeafWindowsRecursive) {
-                try await window.relayoutWindow(on: workspace, .cancellable, forceTile: true)
-            }
+@MainActor func isTilingContainerNeededForRecovery(_ container: TilingContainer) -> Bool {
+    recoveryRecords.contains { id, record in
+        record.isPending && isWindowProtectedForRecovery(id) && record.path?.contains { frame in
+            frame.original === container || recoveredContainers[ObjectIdentifier(frame.original)] === container
+        } == true
+    }
+}
+
+@MainActor private func insertionIndex(
+    siblings: [RecoveryAnchor],
+    originalIndex: Int,
+    in parent: TilingContainer,
+    excluding node: TreeNode,
+) -> Int {
+    let children = parent.children.filter { $0 !== node }
+    // Find a surviving following sibling, then a preceding sibling. Insert just the
+    // returning node; never reposition another live child to replay an old index.
+    for anchor in siblings.dropFirst(originalIndex + 1) {
+        if let index = children.firstIndex(where: { anchor.matches($0) }) { return index }
+    }
+    for anchor in siblings.prefix(originalIndex).reversed() {
+        if let index = children.firstIndex(where: { anchor.matches($0) }) { return index + 1 }
+    }
+    return children.count
+}
+
+@MainActor private func layoutHintsFit(_ path: [RecoveryContainer], root: TilingContainer, returning window: Window) -> Bool {
+    var parent = root
+    for (index, frame) in path.enumerated() {
+        let existing: TilingContainer
+        if index == 0 {
+            existing = root
+        } else if frame.original.parent === parent {
+            existing = frame.original
+        } else if let recovered = recoveredContainers[ObjectIdentifier(frame.original)], recovered.parent === parent {
+            existing = recovered
+        } else {
+            break
         }
-
-        // Rediscovery restores window membership, not which workspace the user is viewing.
-        // Replaying visibility here would switch unrelated monitors during native fullscreen.
-        // Physical display reconnect visibility is handled by monitor placement history.
+        // New live children constitute a changed layout even without a layout callback.
+        // Validate the complete existing path before mutating its style or weights.
+        if existing.children.contains(where: { child in
+            child !== window && child.allInhabitedLeafWindowsRecursive.isEmpty == false &&
+                !frame.children.contains(where: { $0.matches(child) })
+        }) { return false }
+        parent = existing
     }
+    return true
+}
 
-    // The latest tree may omit windows lost in an earlier AX refresh. Restore their membership
-    // as well, and correct any temporary binding to the focused workspace during rediscovery.
-    for (id, binding) in cachedWindowBindings {
-        guard let window = windowsById[id] else { continue }
-        let workspace = Workspace.get(byName: binding.workspaceName)
-        if window.nodeWorkspace != workspace {
-            if binding.floating {
-                window.bindAsFloatingWindow(to: workspace)
+@MainActor private func restoreSiblingWeights(_ anchors: [RecoveryAnchor], in parent: TilingContainer) {
+    guard parent.layout == .tiles else { return }
+    for anchor in anchors {
+        if let child = parent.children.first(where: { anchor.matches($0) }) {
+            child.setWeight(parent.orientation, anchor.weight)
+        }
+    }
+}
+
+@MainActor private func recoveryParent(
+    for window: Window,
+    record: WindowRecoveryRecord,
+    workspace: Workspace,
+) -> (parent: TilingContainer, usesLayoutHints: Bool) {
+    let root = workspace.rootTilingContainer
+    guard let path = record.path, let originalRoot = path.first else { return (root, false) }
+    let hasOtherWindows = root.allLeafWindowsRecursive.contains { $0 !== window }
+    if hasOtherWindows && (root.orientation != originalRoot.orientation || root.layout != originalRoot.layout) {
+        return (root, false)
+    }
+    guard layoutHintsFit(path, root: root, returning: window) else { return (root, false) }
+    if !hasOtherWindows {
+        root.restoreRecoveryLayout(orientation: originalRoot.orientation, layout: originalRoot.layout)
+    }
+    recoveredContainers[ObjectIdentifier(originalRoot.original)] = root
+    restoreSiblingWeights(originalRoot.children, in: root)
+    var parent = root
+    for frame in path.dropFirst() {
+        let key = ObjectIdentifier(frame.original)
+        let container: TilingContainer
+        if frame.original.parent === parent {
+            container = frame.original
+            container.restoreRecoveryLayout(orientation: frame.orientation, layout: frame.layout)
+        } else if let recovered = recoveredContainers[key], recovered.parent === parent {
+            container = recovered
+            container.restoreRecoveryLayout(orientation: frame.orientation, layout: frame.layout)
+        } else {
+            let index = insertionIndex(siblings: frame.siblings, originalIndex: frame.index, in: parent, excluding: frame.original)
+            if frame.original.parent == nil && frame.original.children.isEmpty {
+                container = frame.original
+                container.restoreRecoveryLayout(orientation: frame.orientation, layout: frame.layout)
+                container.bind(to: parent, adaptiveWeight: frame.weight, index: index)
             } else {
-                window.bind(to: workspace.rootTilingContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+                container = TilingContainer(parent: parent, adaptiveWeight: frame.weight, frame.orientation, frame.layout, index: index)
             }
         }
+        recoveredContainers[key] = container
+        restoreSiblingWeights(frame.children, in: container)
+        parent = container
     }
-    return true
+    return (parent, true)
 }
 
-@discardableResult
-@MainActor
-private func restoreTreeRecursive(
-    frozenContainer: FrozenContainer,
-    parent: NonLeafTreeNodeObject,
-    index: Int,
-    windowsById: [OpaqueWindowId: Window],
-) -> Bool {
-    let container = TilingContainer(
-        parent: parent,
-        adaptiveWeight: frozenContainer.weight,
-        frozenContainer.orientation,
-        frozenContainer.layout,
-        index: index,
-    )
-
-    for child in frozenContainer.children {
-        switch child {
-            case .window(let w):
-                // Missing siblings may return later. Restore all available windows in snapshot
-                // order instead of leaving the remainder on the focused workspace.
-                guard let window = windowsById[w.id] else { continue }
-                window.bind(to: container, adaptiveWeight: w.weight, index: INDEX_BIND_LAST)
-            case .container(let c):
-                restoreTreeRecursive(frozenContainer: c, parent: container, index: INDEX_BIND_LAST, windowsById: windowsById)
+@MainActor private func releaseUnusedContainerReferences() {
+    guard !recoveredContainers.isEmpty else { return }
+    var retained: Set<ObjectIdentifier> = []
+    for record in recoveryRecords.values {
+        for frame in record.path ?? [] {
+            retained.insert(ObjectIdentifier(frame.original))
+            for case .container(let container, _) in frame.siblings + frame.children { retained.insert(ObjectIdentifier(container)) }
         }
+        for case .container(let container, _) in record.siblings { retained.insert(ObjectIdentifier(container)) }
     }
+    recoveredContainers = recoveredContainers.filter { retained.contains($0.key) }
+}
+
+@MainActor func windowRecoveryWorkspace(windowId: OpaqueWindowId, appPid: Int32) -> Workspace? {
+    guard let record = recoveryRecords[windowId], record.appPid == appPid else { return nil }
+    return Workspace.get(byName: record.workspaceName)
+}
+
+// Preserve the existing fixture API. Production registration uses the synchronous entry
+// so cancellation cannot leave a published window awaiting its original membership.
+@MainActor func restoreClosedWindowsCacheIfNeeded(newlyDetectedWindow window: Window) async throws -> Bool {
+    restoreClosedWindowIfNeeded(window)
+}
+
+@MainActor func restoreClosedWindowIfNeeded(_ window: Window) -> Bool {
+    guard let record = recoveryRecords[window.windowId], record.appPid == window.app.pid else { return false }
+    let workspace = Workspace.get(byName: record.workspaceName)
+    window.layoutReason = record.layoutReason
+    switch record.parentKind {
+        case .tilingContainer:
+            let destination = recoveryParent(for: window, record: record, workspace: workspace)
+            let index = destination.usesLayoutHints
+                ? insertionIndex(siblings: record.siblings, originalIndex: record.index, in: destination.parent, excluding: window)
+                : INDEX_BIND_LAST
+            window.bind(to: destination.parent, adaptiveWeight: destination.usesLayoutHints ? record.weight : WEIGHT_AUTO, index: index)
+        case .floatingWindowsContainer:
+            window.bindAsFloatingWindow(to: workspace)
+            if isWindowProtectedForRecovery(window.windowId) {
+                retainRecoveredFloatingMembership(window, workspace: workspace)
+            }
+        case .macosFullscreenWindowsContainer:
+            window.bind(to: workspace.macOsNativeFullscreenWindowsContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+        case .macosHiddenAppsWindowsContainer:
+            window.bind(to: workspace.macOsNativeHiddenAppsWindowsContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+        case .macosMinimizedWindowsContainer:
+            window.bind(to: macosMinimizedWindowsContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+        case .macosPopupWindowsContainer:
+            window.bind(to: macosPopupWindowsContainer, adaptiveWeight: WEIGHT_AUTO, index: INDEX_BIND_LAST)
+    }
+    recoveryRecords.removeValue(forKey: window.windowId)
+    releaseUnusedContainerReferences()
     return true
 }
 
-// Consider the following case:
-// 1. Close window
-// 2. The previous step lead to caching the whole world
-// 3. Change something in the layout
-// 4. Lock the screen
-// 5. The cache won't be updated because all alive windows are already cached
-// 6. Unlock the screen
-// 7. The wrong cache is used
-//
-// That's why we have to reset the cache every time layout changes. The layout can only be changed by running commands
-// and with mouse manipulations
+@MainActor func discardLiveRecoveryCapturesForWorkspaceSwitch() {
+    recoveryRecords = recoveryRecords.filter { id, record in record.isPending || Window.get(byId: id) == nil }
+    releaseUnusedContainerReferences()
+}
+
+@MainActor func invalidateClosedWindowLayoutCache() {
+    recoveryRecords = recoveryRecords.filter { id, _ in Window.get(byId: id) == nil }
+    for id in Array(recoveryRecords.keys) { recoveryRecords[id]?.invalidateLayoutHints() }
+    recoveredContainers = [:]
+}
+
+@MainActor private func invalidateLayoutHints(in workspaceNames: Set<String>) {
+    for id in Array(recoveryRecords.keys) where workspaceNames.contains(recoveryRecords[id].orDie().workspaceName) {
+        recoveryRecords[id]?.invalidateLayoutHints()
+    }
+    releaseUnusedContainerReferences()
+}
+
+@MainActor func forgetClosedWindowRecovery(windowId: OpaqueWindowId) {
+    forgetProtectedFloatingWindowRecovery(windowId: windowId)
+    var workspaces: Set<String> = []
+    if let record = recoveryRecords.removeValue(forKey: windowId), record.parentKind == .tilingContainer {
+        workspaces.insert(record.workspaceName)
+    }
+    if let window = Window.get(byId: windowId), window.parent is TilingContainer, let workspace = window.nodeWorkspace {
+        workspaces.insert(workspace.name)
+    }
+    invalidateLayoutHints(in: workspaces)
+}
+
+@MainActor func forgetClosedWindowRecovery(appPid: Int32) {
+    forgetProtectedFloatingWindowRecovery(appPid: appPid)
+    var affected = Set(recoveryRecords.values.filter { $0.appPid == appPid && $0.parentKind == .tilingContainer }.map(\.workspaceName))
+    for workspace in Workspace.all where workspace.allLeafWindowsRecursive.contains(where: { $0.app.pid == appPid && $0.parent is TilingContainer }) {
+        affected.insert(workspace.name)
+    }
+    recoveryRecords = recoveryRecords.filter { $0.value.appPid != appPid }
+    invalidateLayoutHints(in: affected)
+}
+
+@MainActor func discardRecoveryRecordForAliveWindow(_ windowId: OpaqueWindowId, preserveFloatingMembership: Bool) {
+    guard !isWindowRecoverySuspended, let record = recoveryRecords.removeValue(forKey: windowId) else { return }
+    if preserveFloatingMembership,
+       record.parentKind == .floatingWindowsContainer,
+       let window = Window.get(byId: windowId),
+       window.isFloating,
+       let workspace = window.nodeWorkspace,
+       workspace.name == record.workspaceName
+    {
+        // Some windows survive AX discovery throughout the transition. Their source
+        // workspace can still become temporarily invisible during monitor fallback.
+        retainRecoveredFloatingMembership(window, workspace: workspace)
+    }
+    releaseUnusedContainerReferences()
+}
+
 @MainActor func resetClosedWindowsCache() {
-    closedWindowsCache = FrozenWorld(monitors: [], windowIds: [])
-    cachedWindowBindings = [:]
+    resetProtectedFloatingWindowRecovery()
+    recoveryRecords = [:]
+    recoveredContainers = [:]
 }

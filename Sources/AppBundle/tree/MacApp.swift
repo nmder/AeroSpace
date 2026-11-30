@@ -376,21 +376,26 @@ final class MacApp: AbstractApp {
     private var bgTabsScheduledForPrune: Set<UInt32> = []
     private var lifeStatusesOfLastRefresh: [UInt32: WindowLifeStatus] = [:]
     @MainActor private func nonidempotentNativeTabSwapHeuristic(_ aliveOrInvisible: inout [UInt32: WindowLifeStatus]) {
-        let noLongerAlive = lifeStatusesOfLastRefresh.filter { (id, lifeStatus) in lifeStatus == .alive && aliveOrInvisible[id] != .alive }
-        let becameAlive = aliveOrInvisible.filter { (id, lifeStatus) in lifeStatus == .alive && lifeStatusesOfLastRefresh[id] != .alive }
+        let previous = lifeStatusesOfLastRefresh
         lifeStatusesOfLastRefresh = aliveOrInvisible
-        if let backgroundTabId = noLongerAlive.singleOrNil()?.key,
-           let frontmostTabId = becameAlive.singleOrNil()?.key
-        {
-            let tabGroupWindowId = getOrRegisterOpaqueWindowId(backgroundTabId)
-            windowIdMapping.put(tabGroupWindowId, frontmostTabId)
-            aliveOrInvisible[backgroundTabId] = nil
+        let workspaceNames = windowIdMapping.forward.keys.reduce(into: [OpaqueWindowId: String]()) { result, id in
+            result[id] = Window.get(byId: id)?.nodeWorkspace?.name
+        }
+        if let backgroundTabId = applyNativeTabSwapIfNeeded(
+            previous: previous,
+            current: &aliveOrInvisible,
+            mapping: &windowIdMapping,
+            workspaceNames: workspaceNames,
+        ) {
             bgTabsScheduledForPrune.insert(backgroundTabId)
         }
     }
 
     private func destroy() async {
-        _ = await Task.startUnstructured { @MainActor [pid] in _ = MacApp.allAppsMap.removeValue(forKey: pid) }.result
+        _ = await Task.startUnstructured { @MainActor [pid] in
+            forgetClosedWindowRecovery(appPid: pid)
+            _ = MacApp.allAppsMap.removeValue(forKey: pid)
+        }.result
         for (_, job) in setFrameJobs {
             job.cancel()
         }

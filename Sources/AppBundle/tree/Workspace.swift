@@ -13,6 +13,7 @@ final class Workspace: TreeNode, NonLeafTreeNodeObject, Hashable, Comparable {
         let container = mainMonitorInfo.toMonitorOrRearrangeMonitors().getWorkspacesContainerOrCreate()
         super.init(parent: container, adaptiveWeight: 0, index: 0)
         check(forceAssignedMonitorInfo?.toMonitorOrRearrangeMonitors().getWorkspacesContainerOrCreate().bindWorkspace(self) != false)
+        restoreRememberedWorkspaceMonitorPlacement(self)
     }
 
     @MainActor static var all: [Workspace] {
@@ -72,6 +73,9 @@ final class Workspace: TreeNode, NonLeafTreeNodeObject, Hashable, Comparable {
                 workspace.name != focus.workspace.name
         }
         for workspace in garbage {
+            // AX disappearance can empty a workspace before its windows return.
+            // Recreating that workspace must recover placement, not default to main.
+            rememberWorkspaceMonitorPlacement(workspace)
             workspaceNameToWorkspace.removeValue(forKey: workspace.name)
             workspace.unbindFromParent()
         }

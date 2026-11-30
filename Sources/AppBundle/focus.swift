@@ -82,8 +82,11 @@ private struct FrozenFocus: AeroAny, Equatable, Sendable {
     return status
 }
 extension Window {
-    @MainActor func focusWindow() -> Bool {
+    @MainActor func focusWindow(preserveRecoveredFloatingMembership: Bool = false) -> Bool {
         if let focus = toLiveFocusOrNil() {
+            if !preserveRecoveredFloatingMembership && focus.workspace != globalFocus.workspace {
+                releaseRecoveredFloatingMembershipOnWorkspaceSwitch()
+            }
             return setFocus(to: focus)
         } else {
             // todo We should also exit-native-hidden/unminimize[/exit-native-fullscreen?] window if we want to fix ID-B6E178F2
@@ -95,7 +98,10 @@ extension Window {
     @MainActor func toLiveFocusOrNil() -> LiveFocus? { visualWorkspace.map { LiveFocus(windowOrNil: self, workspace: $0) } }
 }
 extension Workspace {
-    @MainActor func focusWorkspace() -> Bool { setFocus(to: toLiveFocus()) }
+    @MainActor func focusWorkspace() -> Bool {
+        if self != globalFocus.workspace { releaseRecoveredFloatingMembershipOnWorkspaceSwitch() }
+        return setFocus(to: toLiveFocus())
+    }
 
     func toLiveFocus() -> LiveFocus {
         // todo unfortunately mostRecentWindowRecursive may recursively reach empty rootTilingContainer

@@ -41,7 +41,7 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
 
 @MainActor func restoreRememberedWorkspaceMonitorPlacement(_ workspace: Workspace) {
     guard workspace.forceAssignedMonitorInfo == nil,
-          let displayId = monitorPlacementHistory.workspaceDisplayIds[workspace.name],
+          let displayId = monitorPlacementHistory.resolvedDisplayId(workspace: workspace.name),
           let monitor = pointToMonitor.values.first(where: { $0.info.physicalDisplayId == displayId })
     else { return }
     _ = monitor.info.bindWorkspace(workspace)
@@ -75,7 +75,10 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
     }
     let byDisplay = Dictionary(uniqueKeysWithValues: pointToMonitor.values.map { ($0.info.physicalDisplayId, $0) })
     let presentIds = Set(byDisplay.keys)
-    let newDisplayIds = monitorPlacementHistory.reconcile(availableDisplayIds: presentIds)
+    let newDisplayIds = monitorPlacementHistory.reconcile(
+        availableDisplayIds: presentIds,
+        externalDisplayIds: Set(newInfos.filter { !$0.isBuiltIn }.map(\.physicalDisplayId)),
+    )
     let fallback = pointToMonitor[.zero] ?? pointToMonitor.values.first.orDie()
 
     for disconnectedMonitor in oldByDisplay.values {
@@ -86,7 +89,7 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
     }
 
     for workspace in Workspace.all {
-        guard let displayId = monitorPlacementHistory.workspaceDisplayIds[workspace.name],
+        guard let displayId = monitorPlacementHistory.resolvedDisplayId(workspace: workspace.name),
               let target = byDisplay[displayId]
         else { continue }
         if workspace.parent !== target.getWorkspacesContainerOrCreate() {
@@ -95,7 +98,7 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
     }
     for displayId in presentIds.subtracting(previouslyPresentIds) {
         guard let name = lastVisibleWorkspaceByDisplay[displayId],
-              monitorPlacementHistory.workspaceDisplayIds[name] == displayId,
+              monitorPlacementHistory.resolvedDisplayId(workspace: name) == displayId,
               let workspace = Workspace.all.first(where: { $0.name == name })
         else { continue }
         _ = byDisplay[displayId]?.info.setVisibleWorkspace(workspace)

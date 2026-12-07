@@ -8,6 +8,227 @@ import Testing
 struct WakeMonitorRecoveryTest {
     init() { setUpWorkspacesForTests() }
 
+    @Test func alternatingKnownExternalDisplaysRecoversExternalPlacements() {
+        let firstDisplay = RecoveryMonitor()
+        let secondDisplay = RecoveryMonitor(physicalDisplayId: "wake-recovery-second-external", monitorAppKitNsScreenScreensId: 3,
+                                           rect: Rect(topLeftX: 4480, topLeftY: 0, width: 2560, height: 1440))
+        // Both displays have already been seen, so connect-time defaults must not replay.
+        reconcileMonitors([mainMonitorInfo, secondDisplay])
+        reconcileMonitors([mainMonitorInfo, firstDisplay])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let externalWorkspace = Workspace.get(byName: "alternate-external")
+        let builtinWorkspace = Workspace.get(byName: "alternate-builtin")
+        #expect(firstDisplay.bindWorkspace(externalWorkspace))
+        recordExplicitWorkspaceMonitorMove(externalWorkspace)
+        recordExplicitWorkspaceMonitorMove(builtinWorkspace)
+        let window = TestWindow.new(id: 1, parent: externalWorkspace.rootTilingContainer)
+        _ = TestWindow.new(id: 2, parent: builtinWorkspace.rootTilingContainer)
+
+        for display in [secondDisplay, firstDisplay, secondDisplay] {
+            reconcileMonitors([mainMonitorInfo])
+            #expect(isWorkspaceAwaitingDisplay(externalWorkspace))
+            reconcileMonitors([mainMonitorInfo, display])
+
+            #expect(window.nodeWorkspace === externalWorkspace)
+            #expect(externalWorkspace.workspaceMonitorInfo.physicalDisplayId == display.physicalDisplayId)
+            #expect(builtinWorkspace.workspaceMonitorInfo.physicalDisplayId == mainMonitorInfo.physicalDisplayId)
+            #expect(!isWorkspaceAwaitingDisplay(externalWorkspace))
+        }
+        // A temporary replacement must not overwrite the preferred physical display.
+        reconcileMonitors([mainMonitorInfo, firstDisplay, secondDisplay])
+        #expect(externalWorkspace.workspaceMonitorInfo.physicalDisplayId == firstDisplay.physicalDisplayId)
+    }
+
+    @Test func directSwapAtSameCoordinatesUsesReplacementPhysicalIdentity() {
+        let preferred = RecoveryMonitor()
+        let replacement = RecoveryMonitor(physicalDisplayId: "wake-recovery-same-position")
+        reconcileMonitors([mainMonitorInfo, replacement])
+        reconcileMonitors([mainMonitorInfo, preferred])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let workspace = Workspace.get(byName: "replacement-same-position")
+        #expect(preferred.bindWorkspace(workspace))
+        recordExplicitWorkspaceMonitorMove(workspace)
+        _ = TestWindow.new(id: 1, parent: workspace.rootTilingContainer)
+
+        reconcileMonitors([mainMonitorInfo, replacement])
+
+        #expect(workspace.workspaceMonitorInfo.physicalDisplayId == replacement.physicalDisplayId)
+        #expect(!isWorkspaceAwaitingDisplay(workspace))
+    }
+
+    @Test func ambiguousReplacementWaitsUntilOnlyOneExternalRemains() {
+        let preferred = RecoveryMonitor()
+        let second = RecoveryMonitor(physicalDisplayId: "wake-recovery-ambiguous-second")
+        let third = RecoveryMonitor(physicalDisplayId: "wake-recovery-ambiguous-third", monitorAppKitNsScreenScreensId: 3,
+                                    rect: Rect(topLeftX: 4480, topLeftY: 0, width: 2560, height: 1440))
+        reconcileMonitors([mainMonitorInfo, second, third])
+        reconcileMonitors([mainMonitorInfo, preferred])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let workspace = Workspace.get(byName: "replacement-ambiguous")
+        #expect(preferred.bindWorkspace(workspace))
+        recordExplicitWorkspaceMonitorMove(workspace)
+        _ = TestWindow.new(id: 1, parent: workspace.rootTilingContainer)
+        reconcileMonitors([mainMonitorInfo])
+        reconcileMonitors([mainMonitorInfo, second, third])
+
+        #expect(workspace.workspaceMonitorInfo.physicalDisplayId == mainMonitorInfo.physicalDisplayId)
+        #expect(isWorkspaceAwaitingDisplay(workspace))
+        reconcileMonitors([mainMonitorInfo, second])
+        #expect(workspace.workspaceMonitorInfo.physicalDisplayId == second.physicalDisplayId)
+        #expect(!isWorkspaceAwaitingDisplay(workspace))
+    }
+
+    @Test func replacementDisplayAlsoReceivesRecreatedWorkspace() async throws {
+        let originalDisplay = RecoveryMonitor()
+        let replacement = RecoveryMonitor(physicalDisplayId: "wake-recovery-recreated-replacement")
+        reconcileMonitors([mainMonitorInfo, replacement])
+        reconcileMonitors([mainMonitorInfo, originalDisplay])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let original = Workspace.get(byName: "replacement-recreated")
+        #expect(originalDisplay.bindWorkspace(original))
+        recordExplicitWorkspaceMonitorMove(original)
+        let window = TestWindow.new(id: 1, parent: original.rootTilingContainer)
+        cacheWindowsBeforeDisappearance([window])
+        window.unbindFromParent()
+        Workspace.garbageCollectUnusedWorkspaces()
+        #expect(original.parent == nil)
+        reconcileMonitors([mainMonitorInfo])
+        reconcileMonitors([mainMonitorInfo, replacement])
+        window.bind(to: globalFocus.workspace.rootTilingContainer, adaptiveWeight: 1, index: INDEX_BIND_LAST)
+
+        #expect(try await restoreClosedWindowsCacheIfNeeded(newlyDetectedWindow: window))
+        #expect(window.nodeWorkspace?.name == original.name)
+        #expect(window.nodeWorkspace?.workspaceMonitorInfo.physicalDisplayId == replacement.physicalDisplayId)
+    }
+
+    @Test func explicitBuiltinMoveWhileWaitingForReplacementRemainsAuthoritative() {
+        let originalDisplay = RecoveryMonitor()
+        let replacement = RecoveryMonitor(physicalDisplayId: "wake-recovery-manual-replacement")
+        reconcileMonitors([mainMonitorInfo, replacement])
+        reconcileMonitors([mainMonitorInfo, originalDisplay])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let workspace = Workspace.get(byName: "replacement-explicit-builtin")
+        #expect(originalDisplay.bindWorkspace(workspace))
+        recordExplicitWorkspaceMonitorMove(workspace)
+        _ = TestWindow.new(id: 1, parent: workspace.rootTilingContainer)
+        reconcileMonitors([mainMonitorInfo])
+        #expect(mainMonitorInfo.bindWorkspace(workspace))
+        recordExplicitWorkspaceMonitorMove(workspace)
+
+        reconcileMonitors([mainMonitorInfo, replacement])
+        #expect(workspace.workspaceMonitorInfo.physicalDisplayId == mainMonitorInfo.physicalDisplayId)
+        reconcileMonitors([mainMonitorInfo, originalDisplay])
+        #expect(workspace.workspaceMonitorInfo.physicalDisplayId == mainMonitorInfo.physicalDisplayId)
+    }
+
+    @Test func replacementDisplayAllowsIntentionalFloatingFollow() {
+        config.crossWorkspaceFloatingWindows = true
+        let originalDisplay = RecoveryMonitor()
+        let replacement = RecoveryMonitor(physicalDisplayId: "wake-recovery-floating-replacement")
+        reconcileMonitors([mainMonitorInfo, replacement])
+        reconcileMonitors([mainMonitorInfo, originalDisplay])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let workspace = Workspace.get(byName: "replacement-floating")
+        #expect(originalDisplay.bindWorkspace(workspace))
+        recordExplicitWorkspaceMonitorMove(workspace)
+        let window = TestWindow.new(id: 1, parent: workspace.floatingWindowsContainer)
+        reconcileMonitors([mainMonitorInfo])
+        reconcileMonitors([mainMonitorInfo, replacement])
+        finishFloatingWindowRecovery(window.windowId)
+        #expect(Workspace.get(byName: "replacement-deliberate-switch").focusWorkspace())
+
+        #expect(shouldRelocateFloatingWindowAcrossWorkspaces(window, workspace: workspace,
+                                                            awaitingDisplay: isWorkspaceAwaitingDisplay(workspace)))
+    }
+
+    @Test func replacementRestoresItsOwnLastVisibleWorkspace() {
+        let preferred = RecoveryMonitor()
+        let replacement = RecoveryMonitor(physicalDisplayId: "wake-recovery-visible-replacement")
+        reconcileMonitors([mainMonitorInfo, replacement])
+        reconcileMonitors([mainMonitorInfo, preferred])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let first = Workspace.get(byName: "replacement-visible-first")
+        let second = Workspace.get(byName: "replacement-visible-second")
+        for (index, workspace) in [first, second].enumerated() {
+            #expect(preferred.bindWorkspace(workspace))
+            recordExplicitWorkspaceMonitorMove(workspace)
+            _ = TestWindow.new(id: OpaqueWindowId(UInt64(index + 1)), parent: workspace.rootTilingContainer)
+        }
+        reconcileMonitors([mainMonitorInfo])
+        reconcileMonitors([mainMonitorInfo, replacement])
+        #expect(replacement.setVisibleWorkspace(first))
+        reconcileMonitors([mainMonitorInfo])
+        reconcileMonitors([mainMonitorInfo, replacement])
+
+        #expect(replacement.visibleWorkspace === first)
+        #expect(first.workspaceMonitorInfo.physicalDisplayId == replacement.physicalDisplayId)
+        #expect(second.workspaceMonitorInfo.physicalDisplayId == replacement.physicalDisplayId)
+    }
+
+    @Test func externalMainDisplayCanReplaceMissingExternal() {
+        let preferred = RecoveryMonitor()
+        let builtin = RecoveryMonitor(physicalDisplayId: mainMonitorInfo.physicalDisplayId,
+                                      monitorAppKitNsScreenScreensId: 1, rect: mainMonitorInfo.rect, isBuiltIn: true)
+        let replacement = RecoveryMonitor(physicalDisplayId: "wake-recovery-external-main", isMain: true)
+        reconcileMonitors([builtin, replacement])
+        reconcileMonitors([builtin, preferred])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let workspace = Workspace.get(byName: "replacement-external-main")
+        #expect(preferred.bindWorkspace(workspace))
+        recordExplicitWorkspaceMonitorMove(workspace)
+        _ = TestWindow.new(id: 1, parent: workspace.rootTilingContainer)
+        reconcileMonitors([builtin])
+        reconcileMonitors([builtin, replacement])
+
+        #expect(workspace.workspaceMonitorInfo.physicalDisplayId == replacement.physicalDisplayId)
+        #expect(workspace.workspaceMonitorInfo.isMain)
+        #expect(!workspace.workspaceMonitorInfo.isBuiltIn)
+    }
+
+    @Test func forceAssignmentWinsOverReplacementDisplay() {
+        let preferred = RecoveryMonitor()
+        let replacement = RecoveryMonitor(physicalDisplayId: "wake-recovery-force-replacement")
+        reconcileMonitors([mainMonitorInfo, replacement])
+        reconcileMonitors([mainMonitorInfo, preferred])
+        defer {
+            reconcileMonitors([mainMonitorInfo])
+            resetClosedWindowsCache()
+        }
+        let workspace = Workspace.get(byName: "replacement-force-builtin")
+        #expect(preferred.bindWorkspace(workspace))
+        recordExplicitWorkspaceMonitorMove(workspace)
+        _ = TestWindow.new(id: 1, parent: workspace.rootTilingContainer)
+        config.workspaceToMonitorForceAssignment = [workspace.name: [.main]]
+        reconcileMonitors([mainMonitorInfo])
+        reconcileMonitors([mainMonitorInfo, replacement])
+
+        #expect(workspace.workspaceMonitorInfo.physicalDisplayId == mainMonitorInfo.physicalDisplayId)
+    }
+
     @Test func recreatedWorkspacesRecoverExternalPlacementWithStaggeredWindows() async throws {
         let external = RecoveryMonitor()
         reconcileMonitors([mainMonitorInfo, external])
@@ -201,12 +422,13 @@ struct WakeMonitorRecoveryTest {
 }
 
 private struct RecoveryMonitor: MonitorInfo {
-    let physicalDisplayId = "wake-recovery-test-external"
-    let monitorAppKitNsScreenScreensId = 2
+    var physicalDisplayId = "wake-recovery-test-external"
+    var monitorAppKitNsScreenScreensId = 2
     let name = "Wake Recovery External"
-    let rect = Rect(topLeftX: 1920, topLeftY: 0, width: 2560, height: 1440)
+    var rect = Rect(topLeftX: 1920, topLeftY: 0, width: 2560, height: 1440)
     var visibleRect: Rect { rect }
     var width: CGFloat { rect.width }
     var height: CGFloat { rect.height }
-    let isMain = false
+    var isMain = false
+    var isBuiltIn = false
 }

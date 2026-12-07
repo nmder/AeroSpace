@@ -3,6 +3,7 @@ import Common
 
 private struct MonitorInfoImpl {
     let physicalDisplayId: String
+    let isBuiltIn: Bool
     let monitorAppKitNsScreenScreensId: Int
     let name: String
     let rect: Rect
@@ -21,6 +22,8 @@ protocol MonitorInfo: AeroAny {
     var monitorAppKitNsScreenScreensId: Int { get }
     /// Physical display UUID, independent of position and NSScreen array ordering.
     var physicalDisplayId: String { get }
+    /// Physical built-in panel, independent of which display macOS marks as main.
+    var isBuiltIn: Bool { get }
     var name: String { get }
     var rect: Rect { get }
     var visibleRect: Rect { get }
@@ -29,9 +32,14 @@ protocol MonitorInfo: AeroAny {
     var isMain: Bool { get }
 }
 
+extension MonitorInfo {
+    var isBuiltIn: Bool { false }
+}
+
 final class LazyMonitorInfo: MonitorInfo {
     private let screen: NSScreen
     var physicalDisplayId: String { screen.physicalDisplayId }
+    var isBuiltIn: Bool { screen.isBuiltIn }
     let monitorAppKitNsScreenScreensId: Int
     let name: String
     let width: CGFloat
@@ -71,9 +79,15 @@ extension NSScreen {
         return "display-\(displayId)"
     }
 
+    fileprivate var isBuiltIn: Bool {
+        let displayId = (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber).uint32Value
+        return CGDisplayIsBuiltin(displayId) != 0
+    }
+
     fileprivate func toMonitorInfo(monitorAppKitNsScreenScreensId: Int) -> MonitorInfo {
         MonitorInfoImpl(
             physicalDisplayId: physicalDisplayId,
+            isBuiltIn: isBuiltIn,
             monitorAppKitNsScreenScreensId: monitorAppKitNsScreenScreensId,
             name: localizedName,
             rect: rect,
@@ -101,6 +115,7 @@ extension NSScreen {
 private let testMonitorInfoRect = Rect(topLeftX: 0, topLeftY: 0, width: 1920, height: 1080)
 private let testMonitorInfo = MonitorInfoImpl(
     physicalDisplayId: "test-main-display",
+    isBuiltIn: true,
     monitorAppKitNsScreenScreensId: 1,
     name: "Test Monitor",
     rect: testMonitorInfoRect,

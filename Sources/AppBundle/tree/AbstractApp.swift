@@ -8,9 +8,12 @@ protocol AbstractApp: AnyObject, Hashable, AeroAny {
     var name: String? { get }
     var execPath: String? { get }
     var bundlePath: String? { get }
+    var isHidden: Bool { get }
 }
 
 extension AbstractApp {
+    var isHidden: Bool { false }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         if lhs.pid == rhs.pid {
             check(lhs === rhs)

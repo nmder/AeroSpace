@@ -1,20 +1,58 @@
 import Common
 
 @MainActor private var lastKnownNativeFocusedWindowId: OpaqueWindowId? = nil
+@MainActor private weak var lastKnownNativeFocusedWindow: Window? = nil
 
 /// The data should flow (from nativeFocused to focused) and
 ///                      (from nativeFocused to lastKnownNativeFocusedWindowId)
 /// Alternative names: takeFocusFromMacOs, syncFocusFromMacOs
-@MainActor func updateFocusCache(_ nativeFocused: Window?) {
+@MainActor func updateFocusCache(_ nativeFocused: Window?, appPid: Int32? = nil) {
     if nativeFocused?.parent is MacosPopupWindowsContainer {
         return
     }
+    let focus = globalFocus
+    let hidingFloatingWindow = [focus.windowOrNil, lastKnownNativeFocusedWindow].compactMap { $0 }.first { window in
+        window.isFloatingForRecovery && window.lifeStatus != .dead &&
+            window.app.isHidden && isSelectedFocusWindow(window, on: focus.workspace) &&
+            (window.nodeWorkspace == nil || window.nodeWorkspace === focus.workspace)
+    }
+    if let hidingFloatingWindow {
+        // Keep the selected identity through missing/stale reports from the hiding app.
+        // A different foreground app completes the handoff even when it has no window.
+        if let nativeFocused {
+            guard !nativeFocused.app.isHidden else { return }
+        } else {
+            guard let appPid, appPid != hidingFloatingWindow.app.pid else { return }
+        }
+        let replacement: Window?
+        if let nativeFocused, nativeFocused.nodeWorkspace === focus.workspace && nativeFocused.isVisibleFocusCandidate {
+            replacement = nativeFocused
+        } else {
+            replacement = mostRecentWindow(in: focus.workspace, matching: { $0.isVisibleFocusCandidate })
+        }
+        _ = setFocus(to: LiveFocus(windowOrNil: replacement, workspace: focus.workspace))
+        // Remember the native report even when keeping an empty destination workspace.
+        // Repeated reports of that same window then preserve ordinary empty-monitor focus.
+        recordNativeFocusedWindow(nativeFocused)
+        if replacement !== nativeFocused { replacement?.nativeFocus() }
+        return
+    }
+    // A missing AX window from the same app must not erase an intentional empty
+    // selection. A different windowless foreground app is an actual app transition.
+    if nativeFocused == nil, focus.windowOrNil == nil,
+       let lastKnownNativeFocusedWindow, lastKnownNativeFocusedWindow.lifeStatus.isInhabited,
+       appPid == lastKnownNativeFocusedWindow.app.pid, !lastKnownNativeFocusedWindow.app.isHidden { return }
     let resumedFloatingWindow = nativeFocused.map { resumeFloatingWindowBeforeNativeFocus($0, on: globalFocus.workspace) } ?? false
     if resumedFloatingWindow || nativeFocused?.windowId != lastKnownNativeFocusedWindowId {
         _ = nativeFocused?.focusWindow(preserveRecoveredFloatingMembership: true)
-        lastKnownNativeFocusedWindowId = nativeFocused?.windowId
     }
-    if let macWindow = nativeFocused as? MacWindow {
+    recordNativeFocusedWindow(nativeFocused)
+}
+
+@MainActor private func recordNativeFocusedWindow(_ window: Window?) {
+    lastKnownNativeFocusedWindowId = window?.windowId
+    lastKnownNativeFocusedWindow = window
+    if let macWindow = window as? MacWindow {
         macWindow.macApp.lastFocusedNativeWindowOpaqueId = macWindow.windowId
     }
 }

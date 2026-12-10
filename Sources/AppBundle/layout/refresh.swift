@@ -35,9 +35,9 @@ func runHeavyCompleteRefreshSession(
     let res = await Result {
         try await $refreshSessionEvent.withValue(event) {
             gcMonitors() // Restore display placement before focus/AX rediscovery can use fallback workspaces.
-            let nativeFocused = try await getNativeFocusedWindow(.cancellable)
-            if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
-            updateFocusCache(nativeFocused)
+            let nativeFocus = try await getNativeFocus(.cancellable)
+            if let nativeFocused = nativeFocus.window { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
+            updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid)
 
             if shouldLayoutWorkspaces && optimisticallyPreLayoutWorkspaces { try await layoutWorkspaces() }
 
@@ -69,9 +69,9 @@ func runLightSession<T>(
     activeRefreshTask?.cancel() // Give priority to runSession
     return try await $refreshSessionEvent.withValue(event) {
         gcMonitors() // Commands and focus callbacks must see the current monitor topology.
-        let nativeFocused = try await getNativeFocusedWindow(.cancellable)
-        if let nativeFocused { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
-        updateFocusCache(nativeFocused)
+        let nativeFocus = try await getNativeFocus(.cancellable)
+        if let nativeFocused = nativeFocus.window { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
+        updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid)
         let focusBefore = globalFocus.windowOrNil
 
         await refreshModel_nonCancellable()

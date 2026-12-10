@@ -42,7 +42,7 @@ private struct FrozenFocus: AeroAny, Equatable, Sendable {
         let window: Window? = windowId.flatMap { Window.get(byId: $0) }
         let workspace = Workspace.get(byName: workspaceName)
 
-        let workspaceFocus = workspace.toLiveFocus()
+        let workspaceFocus = workspace.toLiveFocus(visibleWindowsOnly: windowId == nil)
         let windowFocus = window?.toLiveFocusOrNil() ?? workspaceFocus
 
         return workspaceFocus.workspace != windowFocus.workspace
@@ -67,6 +67,12 @@ private struct FrozenFocus: AeroAny, Equatable, Sendable {
 /// AEROSPACE_WORKSPACE env before accessing the global focus.
 @MainActor var globalFocus: LiveFocus { _focus.live }
 
+/// Hiding can make the selected window unfocusable before native focus reports its successor.
+/// Check the stored selection so a workspace fallback does not erase that transition.
+@MainActor func isSelectedFocusWindow(_ window: Window, on workspace: Workspace) -> Bool {
+    _focus.windowId == window.windowId && _focus.workspaceName == workspace.name
+}
+
 @MainActor func setFocus(to newFocus: LiveFocus) -> Bool {
     if _focus == newFocus.frozen { return true }
     let oldFocus = globalFocus
@@ -82,6 +88,12 @@ private struct FrozenFocus: AeroAny, Equatable, Sendable {
     return status
 }
 extension Window {
+    @MainActor var isVisibleFocusCandidate: Bool {
+        lifeStatus.isInhabited && layoutReason == .standard &&
+            (isFloating || parent is TilingContainer) && !app.isHidden &&
+            (app as? MacApp)?.nsApp.isTerminated != true
+    }
+
     @MainActor func focusWindow(preserveRecoveredFloatingMembership: Bool = false) -> Bool {
         if let focus = toLiveFocusOrNil() {
             if !preserveRecoveredFloatingMembership && focus.workspace != globalFocus.workspace {
@@ -103,15 +115,27 @@ extension Workspace {
         return setFocus(to: toLiveFocus())
     }
 
-    func toLiveFocus() -> LiveFocus {
-        // todo unfortunately mostRecentWindowRecursive may recursively reach empty rootTilingContainer
-        //      while floating or macos unconventional windows might be presented
-        if let wd = mostRecentWindowRecursive ?? anyLeafWindowRecursive {
-            LiveFocus(windowOrNil: wd, workspace: self)
-        } else {
-            LiveFocus(windowOrNil: nil, workspace: self) // emptyWorkspace
-        }
+    @MainActor func toLiveFocus(visibleWindowsOnly: Bool = false) -> LiveFocus {
+        // A stored empty selection must not resolve back to a hidden or unconventional window.
+        // Explicit workspace/window focus retains its existing native-window behavior.
+        let window = visibleWindowsOnly
+            ? mostRecentWindow(in: self, matching: { $0.isVisibleFocusCandidate })
+            : mostRecentWindowRecursive ?? anyLeafWindowRecursive
+        return LiveFocus(windowOrNil: window, workspace: self)
     }
+}
+
+/// Resolve MRU order while skipping ineligible windows, retaining the ordinary child-order fallback.
+@MainActor func mostRecentWindow(in node: TreeNode, matching predicate: (Window) -> Bool) -> Window? {
+    if let window = node as? Window { return predicate(window) ? window : nil }
+    let recentChildren = Array(node._mruChildren)
+    for child in recentChildren {
+        if let window = mostRecentWindow(in: child, matching: predicate) { return window }
+    }
+    for child in node.children where !recentChildren.contains(child) {
+        if let window = mostRecentWindow(in: child, matching: predicate) { return window }
+    }
+    return nil
 }
 
 @MainActor private var _lastKnownFocus: FrozenFocus = _focus

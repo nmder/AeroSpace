@@ -21,5 +21,13 @@ private var focusedApp: (any AbstractApp)? {
 
 @MainActor
 func getNativeFocusedWindow(_ cm: CancellationMode) async throws -> Window? {
-    try await focusedApp?.getFocusedWindow(cm)
+    let focus = try await getNativeFocus(cm)
+    return focus.window
+}
+
+/// Keep the queried app identity even when AX reports no focused window.
+@MainActor
+func getNativeFocus(_ cm: CancellationMode) async throws -> (window: Window?, appPid: Int32?) {
+    let app = try await focusedApp
+    return (try await app?.getFocusedWindow(cm), app?.pid)
 }

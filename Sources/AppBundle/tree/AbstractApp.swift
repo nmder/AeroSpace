@@ -5,6 +5,7 @@ protocol AbstractApp: AnyObject, Hashable, AeroAny {
     var rawAppBundleId: String? { get }
 
     @MainActor func getFocusedWindow(_ cm: CancellationMode) async throws -> Window?
+    @MainActor func getFocusedWindowResult(_ cm: CancellationMode) async throws -> ResOrTimeout<Window?>
     var name: String? { get }
     var execPath: String? { get }
     var bundlePath: String? { get }
@@ -13,6 +14,10 @@ protocol AbstractApp: AnyObject, Hashable, AeroAny {
 
 extension AbstractApp {
     var isHidden: Bool { false }
+
+    @MainActor func getFocusedWindowResult(_ cm: CancellationMode) async throws -> ResOrTimeout<Window?> {
+        .succ(try await getFocusedWindow(cm))
+    }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         if lhs.pid == rhs.pid {

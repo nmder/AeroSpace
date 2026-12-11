@@ -6,7 +6,15 @@ import Common
 /// The data should flow (from nativeFocused to focused) and
 ///                      (from nativeFocused to lastKnownNativeFocusedWindowId)
 /// Alternative names: takeFocusFromMacOs, syncFocusFromMacOs
-@MainActor func updateFocusCache(_ nativeFocused: Window?, appPid: Int32? = nil) {
+@MainActor func updateFocusCache(_ nativeFocused: Window?, appPid: Int32? = nil, timedOut: Bool = false) {
+    if timedOut {
+        // An observed app change invalidates its predecessor's cached native ID.
+        // Keep the weak selected-window identity so a pending hide survives normalization.
+        if let appPid, let lastKnownNativeFocusedWindow, appPid != lastKnownNativeFocusedWindow.app.pid {
+            lastKnownNativeFocusedWindowId = nil
+        }
+        return
+    }
     if nativeFocused?.parent is MacosPopupWindowsContainer {
         return
     }

@@ -37,7 +37,7 @@ func runHeavyCompleteRefreshSession(
             gcMonitors() // Restore display placement before focus/AX rediscovery can use fallback workspaces.
             let nativeFocus = try await getNativeFocus(.cancellable)
             if let nativeFocused = nativeFocus.window { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
-            updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid)
+            updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid, timedOut: nativeFocus.timedOut)
 
             if shouldLayoutWorkspaces && optimisticallyPreLayoutWorkspaces { try await layoutWorkspaces() }
 
@@ -71,7 +71,7 @@ func runLightSession<T>(
         gcMonitors() // Commands and focus callbacks must see the current monitor topology.
         let nativeFocus = try await getNativeFocus(.cancellable)
         if let nativeFocused = nativeFocus.window { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
-        updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid)
+        updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid, timedOut: nativeFocus.timedOut)
         let focusBefore = globalFocus.windowOrNil
 
         await refreshModel_nonCancellable()
@@ -121,11 +121,14 @@ func refreshModel_nonCancellable() async {
 @MainActor
 private func refresh() async throws {
     // Garbage collect terminated apps and windows before working with all windows
-    let mapping = try await MacApp
+    let mapping: [MacApp: ResOrTimeout<[OpaqueWindowId: WindowLifeStatus]>] = try await MacApp
         .refreshAllAndGetAliveWindowIds(frontmostAppBundleId: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
-    let aliveWindowIds = mapping.values.flatMap(\.keys).toSet()
+    let aliveWindowIds = mapping.values.compactMap(\.valueOrNilIfTimeout).flatMap(\.keys).toSet()
+    let timedOutApps = mapping.filter { $0.value == .timeout }.keys.toSet()
 
-    let disappearedWindows = MacWindow.allWindows.filter { !aliveWindowIds.contains($0.windowId) }
+    let disappearedWindows = MacWindow.allWindows.filter {
+        isWindowMissingFromRefresh($0.windowId, aliveWindowIds: aliveWindowIds, appRefreshTimedOut: timedOutApps.contains($0.macApp))
+    }
     // Preserve transition recovery while treating ordinary floating-window dismissal as close.
     cacheWindowsBeforeDisappearance(disappearedWindows)
     for window in disappearedWindows {
@@ -133,14 +136,21 @@ private func refresh() async throws {
         window.garbageCollect(skipClosedWindowsCache: true)
     }
     for (app, windows) in mapping {
-        for (windowId, lifeStatus) in windows {
-            try await MacWindow.getOrRegister(windowId: windowId, macApp: app).lifeStatus = lifeStatus
-            if lifeStatus == .alive { finishFloatingWindowRecovery(windowId) }
+        for (windowId, lifeStatus) in windows.valueOrNilIfTimeout ?? [:] {
+            if let window = try await MacWindow.getOrRegister(windowId: windowId, macApp: app) {
+                window.lifeStatus = lifeStatus
+                if lifeStatus == .alive { finishFloatingWindowRecovery(windowId) }
+            }
         }
     }
 
     // Garbage collect workspaces after apps, because workspaces contain apps.
     Workspace.garbageCollectUnusedWorkspaces()
+}
+
+// Only a successful app refresh can establish that a window disappeared.
+func isWindowMissingFromRefresh(_ windowId: OpaqueWindowId, aliveWindowIds: Set<OpaqueWindowId>, appRefreshTimedOut: Bool) -> Bool {
+    !appRefreshTimedOut && !aliveWindowIds.contains(windowId)
 }
 
 func refreshObs(_: AXObserver, _: AXUIElement, notif: CFString, _: UnsafeMutableRawPointer?) {
@@ -197,7 +207,12 @@ private func layoutWorkspaces() async throws {
         try await workspace.layoutWorkspace()
     }
     for workspace in Workspace.all where !workspace.isVisible {
-        let corner = monitorToOptimalHideCorner[workspace.workspaceMonitorInfo.rect.topLeftCorner] ?? .bottomRightCorner
+
+        // hotfix: A concurrent refresh session may garbage collect the workspace while this loop is suspended
+        // todo: drop this hotfix after we linearize all sessions
+        guard let monitorInfo = workspace.nodeMonitorInfo else { continue }
+
+        let corner = monitorToOptimalHideCorner[monitorInfo.rect.topLeftCorner] ?? .bottomRightCorner
         for window in workspace.allLeafWindowsRecursive {
             try await (window as! MacWindow).hideInCorner(corner) // todo as!
         }

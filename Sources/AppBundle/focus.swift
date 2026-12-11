@@ -120,7 +120,7 @@ extension Workspace {
         // Explicit workspace/window focus retains its existing native-window behavior.
         let window = visibleWindowsOnly
             ? mostRecentWindow(in: self, matching: { $0.isVisibleFocusCandidate })
-            : mostRecentWindowRecursive ?? anyLeafWindowRecursive
+            : mostRecentWindowRecursive
         return LiveFocus(windowOrNil: window, workspace: self)
     }
 }

@@ -95,6 +95,53 @@ struct FloatingWindowHideFocusTest {
         #expect(globalFocus.windowOrNil === fixture.originalWindow)
     }
 
+    @Test(arguments: [true, false])
+    func nativeFocusTimeoutDoesNotConsumeHideHandoff(_ normalizedFirst: Bool) async throws {
+        let fixture = await FloatingHideFixture.moveAndFocus(withDestinationWindow: false)
+        defer {
+            appForTests = nil
+            fixture.cleanUp()
+        }
+        fixture.hiddenApp.isHidden = true
+        if normalizedFirst {
+            fixture.floating.layoutReason = .macos(prevParentKind: .floatingWindowsContainer)
+            fixture.floating.bind(to: macosMinimizedWindowsContainer, adaptiveWeight: 1, index: INDEX_BIND_LAST)
+        }
+        fixture.originalApp.focusQueryTimedOut = true
+        appForTests = fixture.originalApp
+        let nativeFocus = try await getNativeFocus(.cancellable)
+        #expect(nativeFocus.timedOut)
+        updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid, timedOut: nativeFocus.timedOut)
+        fixture.originalApp.focusQueryTimedOut = false
+
+        let resumed = try await getNativeFocus(.cancellable)
+        #expect(!resumed.timedOut)
+        updateFocusCache(resumed.window, appPid: resumed.appPid, timedOut: resumed.timedOut)
+
+        #expect(globalFocus.workspace === fixture.destination)
+        #expect(globalFocus.windowOrNil == nil)
+    }
+
+    @Test func timeoutInDifferentAppAllowsLaterNativeActivation() async throws {
+        let fixture = await FloatingHideFixture.moveAndFocus(withDestinationWindow: false)
+        defer {
+            appForTests = nil
+            fixture.cleanUp()
+        }
+        fixture.hideAndReport(fixture.originalWindow)
+        let otherApp = FloatingHideApp(pid: 1002)
+        otherApp.focusQueryTimedOut = true
+        appForTests = otherApp
+        let nativeFocus = try await getNativeFocus(.cancellable)
+        updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid, timedOut: nativeFocus.timedOut)
+
+        appForTests = fixture.originalApp
+        let resumed = try await getNativeFocus(.cancellable)
+        updateFocusCache(resumed.window, appPid: resumed.appPid, timedOut: resumed.timedOut)
+
+        #expect(globalFocus.windowOrNil === fixture.originalWindow)
+    }
+
     @Test func emptyHandoffDoesNotRetainDeadNativeWindowIdentity() async {
         let fixture = await FloatingHideFixture.moveAndFocus(withDestinationWindow: false)
         defer { fixture.cleanUp() }
@@ -238,7 +285,8 @@ struct FloatingWindowHideFocusTest {
 private struct FloatingHideFixture {
     let original: Workspace
     let destination: Workspace
-    let originalWindow: TestWindow
+    let originalWindow: FloatingHideWindow
+    let originalApp: FloatingHideApp
     let destinationWindow: TestWindow?
     let hiddenApp: FloatingHideApp
     let floating: FloatingHideWindow
@@ -252,7 +300,10 @@ private struct FloatingHideFixture {
         let original = destinationIsBuiltin ? externalWorkspace : builtinWorkspace
         let destination = destinationIsBuiltin ? builtinWorkspace : externalWorkspace
         recordExplicitWorkspaceMonitorMove(destination)
-        let originalWindow = TestWindow.new(id: 1, parent: original.rootTilingContainer)
+        let originalApp = FloatingHideApp(pid: 1000)
+        let originalWindow = FloatingHideWindow(id: 1, originalApp, lastFloatingSize: nil,
+                                                parent: original.rootTilingContainer, adaptiveWeight: 1, index: INDEX_BIND_LAST)
+        originalApp.focusedWindow = originalWindow
         let destinationWindow = withDestinationWindow ? TestWindow.new(id: 2, parent: destination.rootTilingContainer) : nil
         let hiddenApp = FloatingHideApp()
         let floating = FloatingHideWindow(id: 3, hiddenApp, lastFloatingSize: nil,
@@ -268,7 +319,7 @@ private struct FloatingHideFixture {
             #expect(globalFocus.windowOrNil === floating)
             #expect(isSelectedFocusWindow(floating, on: destination))
         }
-        return Self(original: original, destination: destination, originalWindow: originalWindow,
+        return Self(original: original, destination: destination, originalWindow: originalWindow, originalApp: originalApp,
                     destinationWindow: destinationWindow, hiddenApp: hiddenApp, floating: floating)
     }
 
@@ -298,7 +349,12 @@ private final class FloatingHideApp: AbstractApp {
     let execPath: String? = nil
     let bundlePath: String? = nil
     var isHidden = false
-    func getFocusedWindow(_: CancellationMode) async throws -> Window? { nil }
+    var focusQueryTimedOut = false
+    weak var focusedWindow: Window?
+    func getFocusedWindow(_: CancellationMode) async throws -> Window? { focusQueryTimedOut ? nil : focusedWindow }
+    func getFocusedWindowResult(_: CancellationMode) async throws -> ResOrTimeout<Window?> {
+        focusQueryTimedOut ? .timeout : .succ(focusedWindow)
+    }
 }
 
 private struct FloatingHideMonitor: MonitorInfo {

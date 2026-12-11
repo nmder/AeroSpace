@@ -25,9 +25,12 @@ func getNativeFocusedWindow(_ cm: CancellationMode) async throws -> Window? {
     return focus.window
 }
 
-/// Keep the queried app identity even when AX reports no focused window.
+/// Keep app identity and distinguish a missing window from a timed-out or deferred query.
 @MainActor
-func getNativeFocus(_ cm: CancellationMode) async throws -> (window: Window?, appPid: Int32?) {
+func getNativeFocus(_ cm: CancellationMode) async throws -> (window: Window?, appPid: Int32?, timedOut: Bool) {
     let app = try await focusedApp
-    return (try await app?.getFocusedWindow(cm), app?.pid)
+    switch try await app?.getFocusedWindowResult(cm) ?? .succ(nil) {
+        case .succ(let window): return (window, app?.pid, false)
+        case .timeout: return (nil, app?.pid, true)
+    }
 }

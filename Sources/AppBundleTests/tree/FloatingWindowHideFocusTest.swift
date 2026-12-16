@@ -353,7 +353,7 @@ private final class FloatingHideApp: AbstractApp {
     weak var focusedWindow: Window?
     func getFocusedWindow(_: CancellationMode) async throws -> Window? { focusQueryTimedOut ? nil : focusedWindow }
     func getFocusedWindowResult(_: CancellationMode) async throws -> ResOrTimeout<Window?> {
-        focusQueryTimedOut ? .timeout : .succ(focusedWindow)
+        focusQueryTimedOut ? .timeout : .res(focusedWindow)
     }
 }
 

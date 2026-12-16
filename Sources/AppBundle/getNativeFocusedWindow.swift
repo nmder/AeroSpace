@@ -29,8 +29,8 @@ func getNativeFocusedWindow(_ cm: CancellationMode) async throws -> Window? {
 @MainActor
 func getNativeFocus(_ cm: CancellationMode) async throws -> (window: Window?, appPid: Int32?, timedOut: Bool) {
     let app = try await focusedApp
-    switch try await app?.getFocusedWindowResult(cm) ?? .succ(nil) {
-        case .succ(let window): return (window, app?.pid, false)
+    switch try await app?.getFocusedWindowResult(cm) ?? .res(nil) {
+        case .res(let window): return (window, app?.pid, false)
         case .timeout: return (nil, app?.pid, true)
     }
 }

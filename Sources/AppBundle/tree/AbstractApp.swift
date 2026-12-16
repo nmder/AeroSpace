@@ -16,7 +16,7 @@ extension AbstractApp {
     var isHidden: Bool { false }
 
     @MainActor func getFocusedWindowResult(_ cm: CancellationMode) async throws -> ResOrTimeout<Window?> {
-        .succ(try await getFocusedWindow(cm))
+        .res(try await getFocusedWindow(cm))
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {

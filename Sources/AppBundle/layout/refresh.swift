@@ -48,7 +48,10 @@ func runHeavyCompleteRefreshSession(
             updateTrayText()
             SecureInputPanel.shared.refresh()
             try await normalizeLayoutReason()
-            if shouldLayoutWorkspaces { try await layoutWorkspaces() }
+            if shouldLayoutWorkspaces {
+                try await layoutWorkspaces()
+                try await synchronizeNativeFocusAfterWake()
+            }
         }
     }
     switch res {
@@ -73,21 +76,34 @@ func runLightSession<T>(
         if let nativeFocused = nativeFocus.window { try await debugWindowsIfRecording(nativeFocused, .cancellable) }
         updateFocusCache(nativeFocus.window, appPid: nativeFocus.appPid, timedOut: nativeFocus.timedOut)
         let focusBefore = globalFocus.windowOrNil
+        let explicitSelectionRevisionBefore = explicitWakeFocusSelectionRevision
 
         await refreshModel_nonCancellable()
         let result = try await body()
         await refreshModel_nonCancellable()
 
-        let focusAfter = globalFocus.windowOrNil
-
         updateTrayText()
         SecureInputPanel.shared.refresh()
         if !event.isFocusFollowsMouse { try await layoutWorkspaces() }
-        if focusBefore != focusAfter {
-            focusAfter?.nativeFocus() // syncFocusToMacOs
-        }
+        synchronizeNativeFocusAfterSession(
+            focusBefore: focusBefore,
+            explicitSelectionRevisionBefore: explicitSelectionRevisionBefore,
+        )
+        if !event.isFocusFollowsMouse { try await synchronizeNativeFocusAfterWake() }
         if !event.isFocusFollowsMouse { scheduleCancellableCompleteRefreshSession(event) }
         return result
+    }
+}
+
+/// A deliberate wake override may select the very same logical window while
+/// native focus disagrees. It still needs the ordinary post-layout activation.
+@MainActor func synchronizeNativeFocusAfterSession(focusBefore: Window?, explicitSelectionRevisionBefore: UInt64) {
+    let focusAfter = globalFocus.windowOrNil
+    if (focusBefore != focusAfter || explicitSelectionRevisionBefore != explicitWakeFocusSelectionRevision) &&
+        !wakeFocusRecovery.isProtecting
+    {
+        cancelWakeFocusSynchronization()
+        focusAfter?.nativeFocus()
     }
 }
 

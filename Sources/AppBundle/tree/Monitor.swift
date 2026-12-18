@@ -50,6 +50,7 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
 @MainActor func reconcileMonitors(_ newInfos: [MonitorInfo]) {
     // Display enumeration may briefly be empty during wake. Keep the previous tree intact.
     guard !newInfos.isEmpty else { return }
+    invalidateWakeFocusSynchronization()
     let oldMonitors = Array(pointToMonitor.values)
     var oldByDisplay = Dictionary(uniqueKeysWithValues: oldMonitors.map { ($0.info.physicalDisplayId, $0) })
     let previouslyPresentIds = Set(oldByDisplay.keys)
@@ -98,9 +99,12 @@ final class Monitor: TreeNode, NonLeafTreeNodeObject {
     }
     for displayId in presentIds.subtracting(previouslyPresentIds) {
         guard let name = lastVisibleWorkspaceByDisplay[displayId],
-              monitorPlacementHistory.resolvedDisplayId(workspace: name) == displayId,
-              let workspace = Workspace.all.first(where: { $0.name == name })
+              monitorPlacementHistory.resolvedDisplayId(workspace: name) == displayId
         else { continue }
+        // AX disappearance may have collected the empty object, not the visible choice.
+        // Recreate by name before layout's visibility lookup can allocate a stub.
+        let workspace = Workspace.get(byName: name)
+        guard workspace.forceAssignedMonitorInfo.map({ $0.physicalDisplayId == displayId }) != false else { continue }
         _ = byDisplay[displayId]?.info.setVisibleWorkspace(workspace)
     }
 
@@ -139,10 +143,12 @@ extension MonitorInfo {
 
     @MainActor func setVisibleWorkspace(_ workspace: Workspace) -> Bool {
         let container = toMonitorOrRearrangeMonitors().getWorkspacesContainerOrCreate()
+        if container.visibleWorkspaceNameOrStale != workspace.name { invalidateWakeFocusSynchronization() }
         return container.setVisibleWorkspace(workspace)
     }
 
     @MainActor func bindWorkspace(_ workspace: Workspace) -> Bool {
+        if workspace.nodeMonitorInfo?.physicalDisplayId != physicalDisplayId { invalidateWakeFocusSynchronization() }
         return toMonitorOrRearrangeMonitors().getWorkspacesContainerOrCreate().bindWorkspace(workspace)
     }
 }

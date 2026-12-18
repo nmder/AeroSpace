@@ -255,6 +255,115 @@ struct FloatingWindowHideFocusTest {
         #expect(globalFocus.windowOrNil === fixture.originalWindow)
     }
 
+    @Test(arguments: [true, false], [true, false])
+    func wakeRebaseWaitsForValidNormalizedCmdHSuccessor(_ withDestinationWindow: Bool, _ normalRelease: Bool) async {
+        let fixture = await FloatingHideFixture.moveAndFocus(withDestinationWindow: withDestinationWindow)
+        defer { fixture.cleanUp() }
+        beginFloatingWindowSleepRecovery([fixture.floating], reason: .screenLocked)
+        updateFocusCache(fixture.floating, now: 100)
+        if normalRelease { endFloatingWindowSleepRecovery(reason: .screenLocked, now: 101) }
+        fixture.hiddenApp.isHidden = true
+        fixture.floating.layoutReason = .macos(prevParentKind: .floatingWindowsContainer)
+        fixture.floating.bind(to: macosMinimizedWindowsContainer, adaptiveWeight: 1, index: INDEX_BIND_LAST)
+        #expect(isSelectedFocusWindow(fixture.floating, on: fixture.destination))
+        #expect(globalFocus.windowOrNil !== fixture.floating)
+
+        // Missing/same-owner reports neither complete Cmd-H nor spend its pending
+        // rebase, even when the missing report is what observes wake expiry.
+        updateFocusCache(nil, now: 102)
+        updateFocusCache(nil, appPid: fixture.hiddenApp.pid, now: 103)
+        updateFocusCache(nil, appPid: fixture.hiddenApp.pid, timedOut: true, now: 104)
+        #expect(wakeFocusRecovery.needsNativeRebase == !normalRelease)
+        updateFocusCache(fixture.floating, now: 105)
+        #expect(fixture.floating.parent === macosMinimizedWindowsContainer)
+        #expect(fixture.floating.layoutReason == .macos(prevParentKind: .floatingWindowsContainer))
+        #expect(fixture.hiddenApp.isHidden)
+        #expect(fixture.floating.nativeFocusCount == 0)
+        #expect(wakeFocusRecovery.needsNativeRebase == !normalRelease)
+        #expect(isLastObservedNativeFocus(fixture.floating))
+
+        updateFocusCache(fixture.originalWindow, now: 106)
+        #expect(globalFocus.workspace === fixture.destination)
+        #expect(globalFocus.windowOrNil === fixture.destinationWindow)
+        #expect(TestApp.shared.focusedWindow === fixture.destinationWindow)
+        #expect(!wakeFocusRecovery.needsNativeRebase)
+        #expect(isLastObservedNativeFocus(fixture.originalWindow))
+        // A repeats before any acknowledgement of the requested native B focus.
+        updateFocusCache(fixture.originalWindow, now: 107)
+        updateFocusCache(fixture.originalWindow, now: 108)
+        #expect(globalFocus.workspace === fixture.destination)
+        #expect(globalFocus.windowOrNil === fixture.destinationWindow)
+        #expect(fixture.floating.parent === macosMinimizedWindowsContainer)
+        #expect(fixture.floating.nativeFocusCount == 0)
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func normalizedCmdHHandoffPrecedesWakeRebaseForOffWorkspaceSuccessor(_ withDestinationWindow: Bool, _ normalRelease: Bool) async {
+        let fixture = await FloatingHideFixture.moveAndFocus(withDestinationWindow: withDestinationWindow)
+        defer { fixture.cleanUp() }
+        beginFloatingWindowSleepRecovery([fixture.floating], reason: .screenLocked)
+        updateFocusCache(fixture.floating, now: 100)
+        if normalRelease { endFloatingWindowSleepRecovery(reason: .screenLocked, now: 101) }
+        fixture.hiddenApp.isHidden = true
+        fixture.floating.layoutReason = .macos(prevParentKind: .floatingWindowsContainer)
+        fixture.floating.bind(to: macosMinimizedWindowsContainer, adaptiveWeight: 1, index: INDEX_BIND_LAST)
+
+        // The first post-grace report itself may be the visible successor on A.
+        updateFocusCache(fixture.originalWindow, now: 102)
+        #expect(globalFocus.workspace === fixture.destination)
+        #expect(globalFocus.windowOrNil === fixture.destinationWindow)
+        #expect(TestApp.shared.focusedWindow === fixture.destinationWindow)
+        #expect(!wakeFocusRecovery.needsNativeRebase)
+        #expect(isLastObservedNativeFocus(fixture.originalWindow))
+        updateFocusCache(fixture.originalWindow, now: 103)
+        #expect(globalFocus.workspace === fixture.destination)
+        #expect(globalFocus.windowOrNil === fixture.destinationWindow)
+        #expect(fixture.floating.parent === macosMinimizedWindowsContainer)
+        #expect(fixture.hiddenApp.isHidden)
+        #expect(fixture.floating.nativeFocusCount == 0)
+        if let destinationWindow = fixture.destinationWindow {
+            // Once B is observed, a genuinely later A transition is authoritative.
+            updateFocusCache(destinationWindow, now: 104)
+            updateFocusCache(fixture.originalWindow, now: 105)
+            #expect(globalFocus.windowOrNil === fixture.originalWindow)
+            #expect(globalFocus.workspace === fixture.original)
+        }
+    }
+
+    @Test(arguments: [true, false], [true, false])
+    func protectedSuccessorReportDoesNotLoseNormalizedRawCmdHSelection(_ withDestinationWindow: Bool, _ normalRelease: Bool) async {
+        let fixture = await FloatingHideFixture.moveAndFocus(withDestinationWindow: withDestinationWindow)
+        defer { fixture.cleanUp() }
+        beginFloatingWindowSleepRecovery([fixture.floating], reason: .screenLocked)
+        updateFocusCache(fixture.floating, now: 100)
+        fixture.hiddenApp.isHidden = true
+        fixture.floating.layoutReason = .macos(prevParentKind: .floatingWindowsContainer)
+        fixture.floating.bind(to: macosMinimizedWindowsContainer, adaptiveWeight: 1, index: INDEX_BIND_LAST)
+        // Faithful normalization: H is outside every workspace tree (and therefore
+        // outside test Window.get), but its raw stored selection still identifies it.
+        #expect(Window.get(byId: fixture.floating.windowId) == nil)
+        #expect(isSelectedFocusWindow(fixture.floating, on: fixture.destination))
+        updateFocusCache(fixture.originalWindow, now: 101)
+        #expect(wakeFocusRecovery.isProtecting)
+        #expect(isLastObservedNativeFocus(fixture.originalWindow)) // Weak native H is now A.
+        #expect(isSelectedFocusWindow(fixture.floating, on: fixture.destination))
+        if normalRelease { endFloatingWindowSleepRecovery(reason: .screenLocked, now: 101.5) }
+
+        updateFocusCache(fixture.originalWindow, now: 102)
+        #expect(globalFocus.workspace === fixture.destination)
+        #expect(globalFocus.windowOrNil === fixture.destinationWindow)
+        #expect(TestApp.shared.focusedWindow === fixture.destinationWindow)
+        #expect(!isSelectedFocusWindow(fixture.floating, on: fixture.destination))
+        #expect(!wakeFocusRecovery.needsNativeRebase)
+        #expect(isLastObservedNativeFocus(fixture.originalWindow))
+        updateFocusCache(fixture.originalWindow, now: 103)
+        #expect(globalFocus.workspace === fixture.destination)
+        #expect(globalFocus.windowOrNil === fixture.destinationWindow)
+        #expect(fixture.floating.parent === macosMinimizedWindowsContainer)
+        #expect(fixture.hiddenApp.isHidden)
+        #expect(fixture.floating.nativeFocusCount == 0)
+    }
+
     @Test func hidingBackgroundAppDoesNotBlockOrdinaryNativeFocusChange() async {
         let fixture = await FloatingHideFixture.moveAndFocus(withDestinationWindow: true)
         defer { fixture.cleanUp() }

@@ -75,6 +75,7 @@ private struct FrozenFocus: AeroAny, Equatable, Sendable {
 
 @MainActor func setFocus(to newFocus: LiveFocus) -> Bool {
     if _focus == newFocus.frozen { return true }
+    invalidateWakeFocusSynchronization()
     let oldFocus = globalFocus
     // Normalize mruWindow when focus away from a workspace
     if oldFocus.workspace != newFocus.workspace {
@@ -96,6 +97,7 @@ extension Window {
 
     @MainActor func focusWindow(preserveRecoveredFloatingMembership: Bool = false) -> Bool {
         if let focus = toLiveFocusOrNil() {
+            if !preserveRecoveredFloatingMembership { supersedeWakeFocusRecoveryForExplicitSelection() }
             if !preserveRecoveredFloatingMembership && focus.workspace != globalFocus.workspace {
                 releaseRecoveredFloatingMembershipOnWorkspaceSwitch()
             }
@@ -111,6 +113,7 @@ extension Window {
 }
 extension Workspace {
     @MainActor func focusWorkspace() -> Bool {
+        supersedeWakeFocusRecoveryForExplicitSelection()
         if self != globalFocus.workspace { releaseRecoveredFloatingMembershipOnWorkspaceSwitch() }
         return setFocus(to: toLiveFocus())
     }

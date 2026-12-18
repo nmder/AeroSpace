@@ -7,8 +7,13 @@ open class Window: TreeNode, Hashable {
     var lastFloatingSize: CGSize?
     var isFullscreen: Bool = false
     var noOuterGapsInFullscreen: Bool = false
-    var layoutReason: LayoutReason = .standard
-    var lifeStatus: WindowLifeStatus = .alive
+    var layoutReason: LayoutReason = .standard {
+        didSet { if layoutReason != oldValue { wakeFocusSynchronizationJob?.cancel() } }
+    }
+    var lifeStatus: WindowLifeStatus = .alive {
+        didSet { if lifeStatus != oldValue { wakeFocusSynchronizationJob?.cancel() } }
+    }
+    var wakeFocusSynchronizationJob: RunLoopJob?
 
     @MainActor
     init(id: OpaqueWindowId, _ app: any AbstractApp, lastFloatingSize: CGSize?, parent: NonLeafTreeNodeObject, adaptiveWeight: CGFloat, index: Int) {
@@ -16,6 +21,18 @@ open class Window: TreeNode, Hashable {
         self.app = app
         self.lastFloatingSize = lastFloatingSize
         super.init(parent: parent, adaptiveWeight: adaptiveWeight, index: index)
+    }
+
+    @discardableResult
+    @MainActor override func bind(to newParent: NonLeafTreeNodeObject, adaptiveWeight: CGFloat, index: Int) -> BindingData? {
+        if parent !== newParent { wakeFocusSynchronizationJob?.cancel() }
+        return super.bind(to: newParent, adaptiveWeight: adaptiveWeight, index: index)
+    }
+
+    @discardableResult
+    override func unbindFromParent() -> BindingData {
+        wakeFocusSynchronizationJob?.cancel()
+        return super.unbindFromParent()
     }
 
     @MainActor static func get(byId windowId: OpaqueWindowId) -> Window? { // todo make non optional
@@ -48,6 +65,15 @@ open class Window: TreeNode, Hashable {
 
     var isHiddenInCorner: Bool { die("Not implemented") }
     @MainActor func nativeFocus() { die("Not implemented") }
+
+    /// Recovery must never unminimize a window or activate a hidden application.
+    @MainActor func nativeFocusWithoutRestoring(job: RunLoopJob, isStillSelected: @escaping @MainActor @Sendable () -> Bool) async throws {
+        guard try await !isMacosMinimized(.cancellable), !app.isHidden,
+              !job.isCancelled, isStillSelected()
+        else { return }
+        nativeFocus()
+    }
+
     func getAxRect(_ cm: CancellationMode) async throws -> Rect? { die("Not implemented") }
     func getCenter(_ cm: CancellationMode) async throws -> Point? { try await getAxRect(cm)?.center }
 

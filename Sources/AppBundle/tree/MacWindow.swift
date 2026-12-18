@@ -166,6 +166,15 @@ final class MacWindow: Window {
         macApp.nativeFocus(windowId)
     }
 
+    @MainActor override func nativeFocusWithoutRestoring(job: RunLoopJob, isStillSelected: @escaping @MainActor @Sendable () -> Bool) async throws {
+        // Revalidate the model after AX awaits, then check native state again on the
+        // app thread immediately before the non-restoring focus sequence.
+        guard try await macApp.isMacosNativeMinimized(windowId, .cancellable) == false,
+              !job.isCancelled, isStillSelected()
+        else { return }
+        macApp.nativeFocusWithoutRestoring(windowId, recoveryJob: job)
+    }
+
     override func closeAxWindow() {
         forgetClosedWindowRecovery(windowId: windowId)
         garbageCollect(skipClosedWindowsCache: true)

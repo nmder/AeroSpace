@@ -163,7 +163,8 @@ final class MacApp: AbstractApp {
     }
 
     @MainActor func nativeFocus(_ windowId: OpaqueWindowId) {
-        if serverArgs.isReadOnly { return }
+        if serverArgs.isReadOnly || wakeFocusRecovery.isProtecting { return }
+        cancelWakeFocusSynchronization()
         MacApp.focusJob?.cancel()
         guard let nativeWindowId = nativeWindowId(of: windowId) else { return }
         MacApp.focusJob = withWindowAsync(windowId, .cancellable) { [pid] window, job in
@@ -176,6 +177,29 @@ final class MacApp: AbstractApp {
             AXUIElementPerformAction(window, kAXRaiseAction as CFString)
             ASAltTabFocusWindow(pid, nativeWindowId)
             AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        }
+    }
+
+    @MainActor static func cancelPendingNativeFocus() {
+        focusJob?.cancel()
+    }
+
+    @MainActor func nativeFocusWithoutRestoring(_ windowId: OpaqueWindowId, recoveryJob: RunLoopJob) {
+        if serverArgs.isReadOnly || wakeFocusRecovery.isProtecting { return }
+        guard let nativeWindowId = nativeWindowId(of: windowId) else { return }
+        MacApp.focusJob?.cancel()
+        MacApp.focusJob = withWindowAsync(windowId, .cancellable) { [pid, nsApp] window, job in
+            try performNonRestoringNativeFocus(
+                job: job,
+                recoveryJob: recoveryJob,
+                isEligible: {
+                    guard case .res(false) = window.getIndividual(Ax.minimizedAttr) else { return false }
+                    return !nsApp.isHidden && !nsApp.isTerminated
+                },
+                setMain: { window.set(Ax.isMainAttr, true) },
+                raise: { _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString) },
+                activate: { ASAltTabFocusWindow(pid, nativeWindowId) },
+            )
         }
     }
 
@@ -463,6 +487,34 @@ final class MacApp: AbstractApp {
             try? body(window.ax, job)
         } ?? .cancelled
     }
+}
+
+/// AX reads, set-main and raise can block while a newer selection cancels either
+/// job. Recheck both tokens after each blocking step, before activation/final raise.
+func performNonRestoringNativeFocus(
+    job: RunLoopJob,
+    recoveryJob: RunLoopJob,
+    isEligible: () -> Bool,
+    setMain: () -> Void,
+    raise: () -> Void,
+    activate: () -> Void,
+) throws {
+    func mayContinue() throws -> Bool {
+        try job.checkCancellation()
+        try recoveryJob.checkCancellation()
+        let eligible = isEligible()
+        try job.checkCancellation()
+        try recoveryJob.checkCancellation()
+        return eligible
+    }
+    guard try mayContinue() else { return }
+    setMain()
+    guard try mayContinue() else { return }
+    raise()
+    guard try mayContinue() else { return }
+    activate()
+    guard try mayContinue() else { return }
+    raise()
 }
 
 private final class AxWindow {

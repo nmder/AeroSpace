@@ -1,4 +1,5 @@
 import Common
+import Foundation
 
 enum WindowRecoverySuspensionReason: Hashable {
     case systemSleep
@@ -31,12 +32,31 @@ extension Window {
     _ windows: [Window],
     reason: WindowRecoverySuspensionReason = .systemSleep,
 ) {
-    suspensionReasons.insert(reason)
+    let wasEmpty = suspensionReasons.isEmpty
+    let inserted = suspensionReasons.insert(reason).inserted
+    let isPhysicalSleep = reason == .systemSleep || reason == .displaySleep
+    // A fresh physical edge can start another cycle despite a missed lock/session
+    // end. Duplicate active reasons and overlaps never renew a running grace.
+    if wasEmpty || (inserted && isPhysicalSleep && !wakeFocusRecovery.isProtecting) {
+        MacApp.cancelPendingNativeFocus()
+        invalidateWakeFocusSynchronization()
+        wakeFocusRecovery.begin(awaitingResume: reason != .screenLocked)
+    } else if inserted && reason != .screenLocked {
+        wakeFocusRecovery.awaitResume()
+    }
     protectFloatingWindowsForSystemTransition(windows)
 }
 
-@MainActor func endFloatingWindowSleepRecovery(reason: WindowRecoverySuspensionReason = .systemSleep) {
-    suspensionReasons.remove(reason)
+@MainActor func endFloatingWindowSleepRecovery(
+    reason: WindowRecoverySuspensionReason = .systemSleep,
+    now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+) {
+    guard suspensionReasons.remove(reason) != nil else { return }
+    if suspensionReasons.isEmpty {
+        wakeFocusRecovery.end(now: now)
+    } else {
+        wakeFocusRecovery.resume()
+    }
 }
 
 @MainActor func protectFloatingWindowsForSystemTransition(_ windows: [Window]) {
@@ -98,6 +118,7 @@ extension Window {
 
 @MainActor func resetProtectedFloatingWindowRecovery() {
     suspensionReasons = []
+    resetWakeFocusRecovery()
     protectedWindowOwners = [:]
     recoveredFloatingMemberships = [:]
 }
